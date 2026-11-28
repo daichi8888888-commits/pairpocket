@@ -82,12 +82,18 @@ let quizRevealed = false;
 let isProcessingSubs = false;
 
 // 🎙️ 音声で入力欄に自動反映した際の詳細データ保持用
-let pendingVoiceDetail: { type: 'voice', rawText: string, note: string, totalAmount: number, splitText: string } | null = null;
+let pendingVoiceDetail: { type: 'voice', rawText: string, note: string, totalAmount: number, splitText: string, category?: string } | null = null;
+let isReanalyzingVoice = false;
+// 🧾 レシート読込時のAI自動判別カテゴリ・店名
+let pendingReceiptCategory = '';
+let pendingReceiptTitle = '';
+// 📊 履歴画面の表示モード（タイムライン / グラフ分析）
+let historyViewMode: 'timeline' | 'chart' = 'timeline';
 // 💧 水道・光熱費 AI画像読込用の状態
 let isScanningUtil = false;
 let pendingUtilScanItems: { type: 'water' | 'energy', month: string, amount: number, note?: string }[] = [];
 // 🗂️ 暮らし情報メモ・✈️ 旅行・🛒 買い物リスト用の状態
-let vaultFilter = 'all';
+let vaultFilter = 'すべて';
 let isScanningVault = false;
 let activeTripId = '';
 
@@ -319,7 +325,7 @@ function releaseVoiceStream() {
 async function startVoiceRecording(direct = true) {
   voiceDirectMode = direct;
   if (!navigator.mediaDevices?.getUserMedia || !(window as any).MediaRecorder) {
-    alert('この端末・ブラウザは録音に対応していません🙇‍♂️\n「🪄文章入力」からキーボードのマイクボタンで音声入力してください！');
+    alert('この端末・ブラウザは録音に対応していません🙇‍♂️');
     return;
   }
 
@@ -372,6 +378,56 @@ function stopVoiceRecording(cancel: boolean) {
   }
 }
 
+function applyParsedVoiceItems(parsed: any[], voiceTranscript: string, partnerUid: string): boolean {
+  const validCats = ['食費', '外食', '生活', '家賃', '光熱費', '交通', '娯楽', '旅行', 'その他'];
+  let totalClaim = 0;
+  let totalRaw = 0;
+  const titles: string[] = [];
+  const notes: string[] = [];
+  let chosenPayer = uid;
+  let chosenCat = '';
+
+  for (const item of parsed) {
+    const amt = Math.round(Number(item.claimAmount) || 0);
+    if (amt <= 0) continue;
+    totalClaim += amt;
+    totalRaw += Number(item.totalAmount) || amt;
+    if (item.title) titles.push(item.title);
+    if (item.note) notes.push(item.note);
+    if (!chosenCat && item.category && validCats.includes(item.category)) chosenCat = item.category;
+    if (item.payer === 'partner') chosenPayer = partnerUid;
+  }
+
+  if (totalClaim <= 0) return false;
+  if (!chosenCat) chosenCat = 'その他';
+
+  const finalTitle = titles.join('・') || chosenCat;
+  const finalSplitText = parsed.length === 1 ? (parsed[0].splitText || '') : `${parsed.length}件合算`;
+  const finalNote = notes.join(' / ');
+
+  pendingReceiptItems = [];
+  pendingVoiceDetail = {
+    type: 'voice',
+    rawText: voiceTranscript || finalNote || `${finalTitle} ${totalClaim}円`,
+    note: finalNote,
+    totalAmount: totalRaw || totalClaim,
+    splitText: finalSplitText,
+    category: chosenCat
+  };
+
+  if (q('#amount')) q('#amount').value = String(totalClaim);
+  if (q('#title')) q('#title').value = finalTitle;
+  if (q('#payer')) q('#payer').value = chosenPayer;
+  document.querySelectorAll('.payer-btn').forEach((x: any) => {
+    x.classList.toggle('selected', x.dataset.payer === chosenPayer);
+  });
+  if (q('#cat')) q('#cat').value = chosenCat;
+  showCalc();
+  render(false);
+  showToast(`🎙️ 反映完了！「${finalTitle} (${chosenCat}・${yen(totalClaim)})」`);
+  return true;
+}
+
 async function handleVoiceStop() {
   const recorderMime = voiceRecorder?.mimeType || pickRecorderMime() || 'audio/webm';
   releaseVoiceStream();
@@ -397,98 +453,47 @@ async function handleVoiceStop() {
     const partnerName = partnerMember?.profiles?.display_name || '相手';
     const partnerUid = partnerMember?.user_id || uid;
 
-    if (voiceDirectMode) {
-      // ワンタップ入力反映モード：音声から文字起こし＆JSON抽出して、入力画面のフィールドに自動反映！
-      const prompt = `この音声を正確に日本語で文字起こししつつ、ペアの支出情報を抽出しJSONオブジェクトのみ出力せよ。
+    const prompt = `この音声を正確に日本語で文字起こししつつ、ペアの支出情報を抽出しJSONオブジェクトのみ出力せよ。
 ルール:
 - transcriptは音声の正確な文字起こしテキスト（例：「私がカフェで1400円払って割り勘」）。
 - itemsは抽出した支出配列:
-  - title: 品目・内容（例：「カフェ」）
+  - title: 品目・内容（例：「カフェ」「スーパー」）
   - totalAmount: 支払った総額(整数、わかる場合。不明ならclaimAmountと同額)
   - claimAmount: 「立て替えた人が相手に請求する金額(整数)」。割り勘・折半や特に指定がない共有支出は支払総額の半分(50%)、相手の分を全額立て替えた場合は100%にする。
   - splitText: 「2人で割り勘 (50%)」「相手分を全額立替 (100%)」などの計算内訳説明
   - payer: 話し手(私)が払ったなら"me"、相手(${partnerName})が払ったなら"partner"。特に言及がなければ"me"。
-  - category: ["食費","外食","生活","家賃","光熱費","交通","娯楽","旅行","その他"]のいずれか。
+  - category: 必ず ["食費","外食","生活","家賃","光熱費","交通","娯楽","旅行","その他"] の中から最も適切なものを自動判別して選ぶこと（例: スーパー・食材→食費、ランチ・カフェ・居酒屋→外食、日用品・ドラッグストア→生活、電車・タクシー・ガソリン→交通、映画・ゲーム・デート→娯楽）。
   - note: 補足メモ（例：「1,400円の割り勘」）
 - 音声が聞き取れない・金額が含まれない場合は {"transcript":"","items":[]} を出力せよ。
 出力例: {"transcript":"カフェで1400円払って割り勘","items":[{"title":"カフェ","totalAmount":1400,"claimAmount":700,"splitText":"2人で割り勘 (50%)","payer":"me","category":"外食","note":"1,400円の割り勘"}]}`;
 
-      const resText = await callGeminiAPI([
-        { text: prompt },
-        { inlineData: { mimeType, data } }
-      ], true);
-      const parsedObj = JSON.parse(resText);
-      const parsed = Array.isArray(parsedObj) ? parsedObj : (parsedObj?.items || []);
-      const voiceTranscript = (typeof parsedObj?.transcript === 'string' && parsedObj.transcript) ? parsedObj.transcript : '';
-      if (!Array.isArray(parsed) || parsed.length === 0) {
+    const resText = await callGeminiAPI([
+      { text: prompt },
+      { inlineData: { mimeType, data } }
+    ], true);
+    const parsedObj = JSON.parse(resText);
+    const parsed = Array.isArray(parsedObj) ? parsedObj : (parsedObj?.items || []);
+    const voiceTranscript = (typeof parsedObj?.transcript === 'string' && parsedObj.transcript) ? parsedObj.transcript : '';
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      if (voiceTranscript) {
+        pendingVoiceDetail = {
+          type: 'voice',
+          rawText: voiceTranscript,
+          note: '金額を読み取れませんでした。文章を修正して再計算してください',
+          totalAmount: 0,
+          splitText: ''
+        };
+        render(false);
+        showToast('⚠️ 金額が聞き取れませんでした。下の文章を修正して再計算できます', true);
+      } else {
         showToast('⚠️ 金額や内容が聞き取れませんでした。例：「カフェ1400円割り勘」のように話してください', true);
-        return;
       }
+      return;
+    }
 
-      // 複数件話した場合は合算して入力欄に反映
-      let totalClaim = 0;
-      let totalRaw = 0;
-      const titles: string[] = [];
-      const notes: string[] = [];
-      let chosenPayer = uid;
-      let chosenCat = '';
-
-      for (const item of parsed) {
-        const amt = Math.round(Number(item.claimAmount) || 0);
-        if (amt <= 0) continue;
-        totalClaim += amt;
-        totalRaw += Number(item.totalAmount) || amt;
-        if (item.title) titles.push(item.title);
-        if (item.note) notes.push(item.note);
-        if (!chosenCat && item.category) chosenCat = item.category;
-        if (item.payer === 'partner') chosenPayer = partnerUid;
-      }
-
-      if (totalClaim <= 0) {
-        showToast('⚠️ 有効な金額が聞き取れませんでした', true);
-        return;
-      }
-
-      const finalTitle = titles.join('・') || '支出';
-      const finalSplitText = parsed.length === 1 ? (parsed[0].splitText || '') : `${parsed.length}件合算`;
-      const finalNote = notes.join(' / ');
-
-      pendingReceiptItems = [];
-      pendingVoiceDetail = {
-        type: 'voice',
-        rawText: voiceTranscript || finalNote || `${finalTitle} ${totalClaim}円`,
-        note: finalNote,
-        totalAmount: totalRaw || totalClaim,
-        splitText: finalSplitText
-      };
-
-      if (q('#amount')) q('#amount').value = String(totalClaim);
-      if (q('#title')) q('#title').value = finalTitle;
-      if (q('#payer')) q('#payer').value = chosenPayer;
-      document.querySelectorAll('.payer-btn').forEach((x: any) => {
-        x.classList.toggle('selected', x.dataset.payer === chosenPayer);
-      });
-      if (q('#cat') && chosenCat) q('#cat').value = chosenCat;
-      showCalc();
-      showToast(`🎙️ 入力欄に反映しました！「${finalTitle} (${yen(totalClaim)})」`);
-    } else {
-      // モーダル内モード：文字起こししてプレビュー表示
-      const transcript = (await callGeminiAPI([
-        { text: 'この音声を日本語で正確に文字起こししてください。金額は算用数字（例: 2400円）で書いてください。文字起こし結果のテキストのみを出力し、説明や前置きは一切不要です。無音や聞き取れない場合は何も出力しないでください。' },
-        { inlineData: { mimeType, data } }
-      ], false)).trim();
-
-      if (!transcript) {
-        showToast('⚠️ 音声が聞き取れませんでした', true);
-        return;
-      }
-      const ta = q('#smartInputText');
-      if (ta) {
-        const cur = ta.value.trim();
-        ta.value = cur ? `${cur}。${transcript}` : transcript;
-      }
-      showToast('🎙️ 文字起こし完了！AIで解析します');
-      q('#btnRunSmartParse')?.click();
+    const ok = applyParsedVoiceItems(parsed, voiceTranscript, partnerUid);
+    if (!ok) {
+      showToast('⚠️ 有効な金額が聞き取れませんでした', true);
     }
   } catch (err: any) {
     alert(err?.message || '音声解析に失敗しました');
@@ -500,7 +505,7 @@ async function handleVoiceStop() {
 
 // モーダル表示中・録音中・10秒タイマー中・画像解析中など、再描画すると操作が途切れる状態か
 function isUiBusy() {
-  if (isListening || isTranscribing || isScanningUtil || isScanningVault || timerGameState === 'running') return true;
+  if (isListening || isTranscribing || isReanalyzingVoice || isScanningUtil || isScanningVault || timerGameState === 'running') return true;
   return ['#editModal', '#receiptModal', '#receiptDetailModal', '#smartInputModal', '#aiReportModal']
     .some(id => q(id)?.style.display === 'flex');
 }
@@ -1106,6 +1111,8 @@ function setTab(tab: string) {
 async function render(isInitial = false) {
   const currentAmt = val('#amount');
   const currentTitle = val('#title');
+  const currentCat = val('#cat');
+  const currentPayer = val('#payer') || uid;
 
   let pairName = 'ふたりの家計'; let inviteCode = '';
   if (!isInitial) {
@@ -1316,6 +1323,130 @@ async function render(isInitial = false) {
   const myPaidTotal = expenses.filter(e => !(typeof e.title === 'string' && e.title.startsWith('[削除済]')) && e.payer_id === uid).reduce((s, e) => s + (Number(e.amount) || 0), 0);
   const partnerPaidTotal = expenses.filter(e => !(typeof e.title === 'string' && e.title.startsWith('[削除済]')) && e.payer_id !== uid).reduce((s, e) => s + (Number(e.amount) || 0), 0);
 
+  // ② ビジュアル家計ダッシュボード（ドーナツグラフ＋直近6ヶ月推移＋負担比率）
+  const catColors: Record<string, string> = {
+    '食費': '#E2556F', '外食': '#F08C4B', '生活': '#2EB886', '家賃': '#4A8FE7',
+    '光熱費': '#FAB005', '交通': '#5C7CFA', '娯楽': '#9775FA', '旅行': '#20C997', 'その他': '#988D93'
+  };
+  const catStatsMap: Record<string, { sum: number; count: number }> = {};
+  validFilteredExps.forEach(e => {
+    const c = (e.category && catColors[e.category]) ? e.category : 'その他';
+    if (!catStatsMap[c]) catStatsMap[c] = { sum: 0, count: 0 };
+    catStatsMap[c].sum += Number(e.amount) || 0;
+    catStatsMap[c].count += 1;
+  });
+  const sortedCatStats = Object.entries(catStatsMap).sort((a, b) => b[1].sum - a[1].sum);
+
+  const donutR = 54;
+  const donutC = 2 * Math.PI * donutR;
+  let donutOffset = 0;
+  const donutSegments = sortedCatStats.map(([c, info]) => {
+    const ratio = filteredTotalAmount > 0 ? info.sum / filteredTotalAmount : 0;
+    const dashLen = ratio * donutC;
+    const seg = `<circle cx="70" cy="70" r="${donutR}" fill="none" stroke="${catColors[c] || '#988D93'}" stroke-width="18" stroke-dasharray="${dashLen.toFixed(2)} ${donutC.toFixed(2)}" stroke-dashoffset="${(-donutOffset).toFixed(2)}" transform="rotate(-90 70 70)" />`;
+    donutOffset += dashLen;
+    return seg;
+  }).join('');
+
+  const filteredMyPaid = validFilteredExps.filter(e => e.payer_id === uid).reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const filteredPartnerPaid = validFilteredExps.filter(e => e.payer_id !== uid).reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const myPct = filteredTotalAmount > 0 ? Math.round((filteredMyPaid / filteredTotalAmount) * 100) : 50;
+  const partnerPct = 100 - myPct;
+
+  // 直近6ヶ月の月別集計
+  const monthTotalsMap: Record<string, number> = {};
+  expenses.forEach(e => {
+    if (typeof e.title === 'string' && e.title.startsWith('[削除済]')) return;
+    const ym = (e.expense_date || '').slice(0, 7);
+    if (!ym) return;
+    monthTotalsMap[ym] = (monthTotalsMap[ym] || 0) + (Number(e.amount) || 0);
+  });
+  const trendMonths = Object.keys(monthTotalsMap).sort().slice(-6);
+  const maxTrendAmt = Math.max(1, ...trendMonths.map(m => monthTotalsMap[m] || 0));
+
+  const trendBarsHtml = trendMonths.length === 0
+    ? '<p class="muted" style="text-align:center; padding:16px 0;">まだ月別データがありません</p>'
+    : `<div style="display:flex; align-items:flex-end; justify-content:space-around; gap:8px; height:146px; padding-top:22px;">
+        ${trendMonths.map(m => {
+          const amt = monthTotalsMap[m] || 0;
+          const barH = Math.max(8, Math.round((amt / maxTrendAmt) * 96));
+          const isSel = currentMonth === m;
+          const shortAmt = amt >= 10000 ? `${(amt / 10000).toFixed(1)}万` : `${Math.round(amt / 1000)}千`;
+          return `
+            <div style="flex:1; display:flex; flex-direction:column; align-items:center; min-width:0;">
+              <div style="font-size:10px; font-weight:700; color:${isSel ? '#C43E57' : '#665C62'}; margin-bottom:4px; font-variant-numeric:tabular-nums; white-space:nowrap;">${amt > 0 ? shortAmt : '0'}</div>
+              <div style="width:100%; max-width:34px; height:${barH}px; border-radius:9px 9px 4px 4px; background:${isSel ? 'linear-gradient(180deg, #E2556F, #C9465E)' : '#EADFE4'}; transition:height 0.25s ease;"></div>
+              <div style="font-size:11px; font-weight:700; color:${isSel ? '#211C1F' : '#988D93'}; margin-top:6px; white-space:nowrap;">${parseInt(m.split('-')[1], 10)}月</div>
+            </div>
+          `;
+        }).join('')}
+      </div>`;
+
+  const historyChartHtml = `
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+        <h2 style="margin:0;">カテゴリ別内訳</h2>
+        <span class="muted" style="font-size:11px;">${currentMonth === 'all' ? '全期間' : `${currentMonth.split('-')[0]}年${parseInt(currentMonth.split('-')[1], 10)}月`}</span>
+      </div>
+      ${validFilteredExps.length === 0 ? '<p class="muted" style="text-align:center; padding:24px 0;">まだデータがありません</p>' : `
+        <div style="display:flex; align-items:center; justify-content:center; margin:4px 0 16px;">
+          <div style="position:relative; width:140px; height:140px;">
+            <svg viewBox="0 0 140 140" style="width:140px; height:140px;">
+              <circle cx="70" cy="70" r="${donutR}" fill="none" stroke="#F3EEF0" stroke-width="18" />
+              ${donutSegments}
+            </svg>
+            <div style="position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; pointer-events:none;">
+              <span style="font-size:10px; font-weight:700; color:#988D93;">合計</span>
+              <b style="font-size:15px; color:#211C1F; font-variant-numeric:tabular-nums; margin-top:1px;">${yen(filteredTotalAmount)}</b>
+            </div>
+          </div>
+        </div>
+        <div>
+          ${sortedCatStats.map(([c, info]) => {
+            const pct = filteredTotalAmount > 0 ? Math.round((info.sum / filteredTotalAmount) * 100) : 0;
+            const col = catColors[c] || '#988D93';
+            return `
+              <div style="margin-bottom:10px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; font-size:12.5px; margin-bottom:4px;">
+                  <span style="display:flex; align-items:center; gap:6px; font-weight:700; color:#211C1F;">
+                    <span style="width:9px; height:9px; border-radius:50%; background:${col}; display:inline-block; flex-shrink:0;"></span>
+                    ${getCatIcon(c)} ${esc(c)} <span class="muted" style="font-size:11px; font-weight:600;">(${info.count}件)</span>
+                  </span>
+                  <span style="font-weight:800; color:#211C1F; font-variant-numeric:tabular-nums;">${yen(info.sum)} <span class="muted" style="font-size:11px; font-weight:600;">${pct}%</span></span>
+                </div>
+                <div style="height:6px; border-radius:999px; background:#F3EEF0; overflow:hidden;">
+                  <div style="height:100%; width:${pct}%; background:${col}; border-radius:999px;"></div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `}
+    </div>
+
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+        <h2 style="margin:0;">直近6ヶ月の推移</h2>
+        <span class="muted" style="font-size:11px;">請求合計</span>
+      </div>
+      ${trendBarsHtml}
+    </div>
+
+    ${validFilteredExps.length > 0 ? `
+      <div class="card">
+        <h2 style="margin-bottom:10px;">ふたりの立替バランス</h2>
+        <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:700; margin-bottom:6px;">
+          <span style="color:#C43E57;">${esc(myName)} ${myPct}% (${yen(filteredMyPaid)})</span>
+          <span style="color:#4A8FE7;">${esc(partnerName)} ${partnerPct}% (${yen(filteredPartnerPaid)})</span>
+        </div>
+        <div style="height:10px; border-radius:999px; background:#EBF3FE; overflow:hidden; display:flex;">
+          <div style="width:${myPct}%; background:linear-gradient(90deg, #E2556F, #F07B90);"></div>
+          <div style="width:${partnerPct}%; background:#4A8FE7;"></div>
+        </div>
+      </div>
+    ` : ''}
+  `;
+
   const fmtSubDate = (d: any) => {
     if (!d) return '-';
     if (d === 'last') return '月末';
@@ -1422,13 +1553,28 @@ async function render(isInitial = false) {
         </div>
 
         <div class="card" style="margin-top: 0;">
-          <!-- AI スマート入力ツールバー -->
-          <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 14px;">
-            <button id="btnQuickVoice" type="button" class="ai-tool-tile" style="background:#FCEEF1; border-color:#F1D9E0; color:#C43E57;">🎙️ 音声入力</button>
-            <button id="btnSmartInput" type="button" class="ai-tool-tile">🪄 AI文章</button>
-            <button id="btnReceipt" type="button" class="ai-tool-tile">📷 レシート</button>
+          <!-- AI スマート入力ツールバー（音声＋複数レシート対応） -->
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px;">
+            <button id="btnQuickVoice" type="button" class="ai-tool-tile" style="background:#FCEEF1; border-color:#F1D9E0; color:#C43E57; padding: 10px 6px; font-size: 12.5px;">🎙️ 音声入力</button>
+            <button id="btnReceipt" type="button" class="ai-tool-tile" style="padding: 10px 6px; font-size: 12.5px;">📷 レシート (複数OK)</button>
           </div>
-          <input type="file" id="receiptInput" accept="image/*" style="display:none;">
+          <input type="file" id="receiptInput" accept="image/*" multiple style="display:none;">
+
+          ${pendingVoiceDetail ? `
+            <div id="voiceTranscriptBox" style="background:#FCF8F9; border:1px solid #F1D9E0; border-radius:14px; padding:11px 12px; margin-bottom:14px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px;">
+                <span style="font-size:11.5px; font-weight:800; color:#C43E57;">🎙️ 聞き取った文章（確認・文章で修正OK）</span>
+                <button id="btnDismissVoiceBox" type="button" class="ghost" style="padding:2px 7px; font-size:12px; border-radius:7px; color:#988D93;">×</button>
+              </div>
+              <textarea id="voiceEditTranscript" class="field" rows="2" style="margin:0 0 8px; background:#fff; font-size:13px; line-height:1.45; resize:vertical; min-height:54px;">${esc(pendingVoiceDetail.rawText)}</textarea>
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span class="muted" style="font-size:11px; flex:1; min-width:120px;">
+                  ${pendingVoiceDetail.totalAmount > 0 ? `総額 ${yen(pendingVoiceDetail.totalAmount)}` : ''}${pendingVoiceDetail.splitText ? ` · ${esc(pendingVoiceDetail.splitText)}` : ''}${pendingVoiceDetail.category ? ` · ${esc(pendingVoiceDetail.category)}` : ''}
+                </span>
+                <button id="btnReanalyzeVoiceText" type="button" class="dark" style="padding:7px 12px; font-size:11.5px; border-radius:9px; white-space:nowrap;">🔄 文章で再計算・反映</button>
+              </div>
+            </div>
+          ` : ''}
 
           <div style="display: flex; justify-content: space-between; align-items: center;">
             <label class="field-label">相手への請求額</label>
@@ -1460,9 +1606,31 @@ async function render(isInitial = false) {
           
           <button id="split" class="split">÷ 2人で割り勘（50%）にする</button>
           
-          <label class="field-label" style="margin-top: 18px;">立て替えた人</label>
-          <div class="payer-buttons">${members.map((m) => `<button type="button" class="payer-btn ${m.user_id === uid ? 'selected' : ''}" data-payer="${m.user_id}">${esc(name(m.user_id))}</button>`).join('')}</div>
-          <input id="payer" type="hidden" value="${uid}">
+          <label class="field-label" style="margin-top: 16px;">立て替えた人</label>
+          <div class="payer-buttons">${members.map((m) => `<button type="button" class="payer-btn ${m.user_id === currentPayer ? 'selected' : ''}" data-payer="${m.user_id}">${esc(name(m.user_id))}</button>`).join('')}</div>
+          <input id="payer" type="hidden" value="${currentPayer}">
+
+          <!-- 案A：金額を入れて1タップで即保存（タイトル・カテゴリ自動入力） -->
+          <div style="margin-top: 16px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:7px;">
+              <label class="field-label" style="margin:0;">⚡ 1タップで即保存</label>
+              <span class="muted" style="font-size:10.5px;">金額入力後そのまま保存</span>
+            </div>
+            <div style="display:grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px;">
+              ${[
+                { cat: '食費', icon: '🛒', bg: '#FCEEF1', bd: '#F1D9E0', col: '#C43E57' },
+                { cat: '外食', icon: '🍽️', bg: '#FFF4EB', bd: '#F8DFCA', col: '#C75C1E' },
+                { cat: '生活', icon: '🧻', bg: '#EBF9F5', bd: '#CBEAD9', col: '#1F6E50' },
+                { cat: '交通', icon: '🚃', bg: '#EEF6FF', bd: '#D5E7FA', col: '#2E62B0' },
+                { cat: '娯楽', icon: '🎡', bg: '#F3F0FF', bd: '#DFD7FB', col: '#5B46A6' },
+                { cat: 'その他', icon: '🛍️', bg: '#F7F4F6', bd: '#EDE8EB', col: '#52494E' }
+              ].map(b => `
+                <button type="button" class="quick-cat-save" data-cat="${b.cat}" style="display:flex; align-items:center; justify-content:center; gap:5px; padding:11px 6px; border-radius:12px; border:1px solid ${b.bd}; background:${b.bg}; color:${b.col}; font-size:12.5px; font-weight:800; cursor:pointer; white-space:nowrap;">
+                  <span>${b.icon}</span><span>${b.cat}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
           
           <div style="border-top: 1px solid #EDE8EB; margin: 16px 0 14px;"></div>
 
@@ -1473,13 +1641,13 @@ async function render(isInitial = false) {
             </div>
           ` : ''}
 
-          <label class="field-label">内容・メモ</label>
-          <input id="title" class="field" placeholder="例：カフェ、スーパー、日用品" value="${currentTitle}">
+          <label class="field-label">内容・メモ（任意）</label>
+          <input id="title" class="field" placeholder="空欄なら選んだカテゴリ名が入ります" value="${currentTitle}">
           
           <label class="field-label">カテゴリー</label>
           <select id="cat" class="field" style="margin-bottom: 2px;">
-            <option value="" selected>カテゴリーを選択（任意）</option>
-            ${['食費', '外食', '生活', '家賃', '光熱費', '交通', '娯楽', '旅行', 'その他'].map(x => `<option value="${x}">${x}</option>`).join('')}
+            <option value="" ${!currentCat ? 'selected' : ''}>カテゴリーを選択（任意）</option>
+            ${['食費', '外食', '生活', '家賃', '光熱費', '交通', '娯楽', '旅行', 'その他'].map(x => `<option value="${x}" ${currentCat === x ? 'selected' : ''}>${x}</option>`).join('')}
           </select>
         </div>
       </section>
@@ -1538,27 +1706,33 @@ async function render(isInitial = false) {
             <span class="muted">選択期間の請求合計 (${validFilteredExps.length}件)</span>
             <b style="font-size:15px; color:#211C1F; font-variant-numeric:tabular-nums;">${yen(filteredTotalAmount)}</b>
           </div>
-        </div>
-
-        <div class="card list-card">
-          <div class="list-card-header">
-            <h2>タイムライン</h2>
-            <span class="muted" style="font-size:10.5px; white-space:nowrap;">🧾🎙️🪄タップで詳細</span>
-          </div>
-          <div class="list-card-body">
-            ${timelineHtml}
+          <div style="display:flex; gap:6px; margin-top:10px;">
+            <button type="button" class="sched-mode-btn history-mode-btn ${historyViewMode === 'timeline' ? 'active' : 'inactive'}" data-mode="timeline">📜 タイムライン</button>
+            <button type="button" class="sched-mode-btn history-mode-btn ${historyViewMode === 'chart' ? 'active' : 'inactive'}" data-mode="chart">📊 グラフ分析</button>
           </div>
         </div>
 
-        <div class="card list-card">
-          <div class="list-card-header">
-            <h2>精算履歴</h2>
-            <span class="muted" style="font-size:11px;">${filteredSettlements.length}件</span>
+        ${historyViewMode === 'chart' ? historyChartHtml : `
+          <div class="card list-card">
+            <div class="list-card-header">
+              <h2>タイムライン</h2>
+              <span class="muted" style="font-size:10.5px; white-space:nowrap;">🧾🎙️タップで詳細</span>
+            </div>
+            <div class="list-card-body">
+              ${timelineHtml}
+            </div>
           </div>
-          <div class="list-card-body" style="max-height: 36vh;">
-            ${filteredSettlements.map(s => `<div class="expense"><div class="expense-left"><div class="cat-avatar" style="background:#EBF7F2; color:#1F6E50; border-color:#D2EFE3;">✓</div><div><b class="break-text" style="font-size:14px;">${esc(name(s.from_user_id))} → ${esc(name(s.to_user_id))}</b><div class="muted" style="font-size:11px;">${new Date(s.settled_at).toLocaleDateString('ja-JP')}</div></div></div><div class="expense-right"><b style="font-size: 15px; font-variant-numeric:tabular-nums;">${yen(s.amount)}</b><br><button class="undo-settle ghost" data-id="${s.id}" style="color:#C43E57; padding:3px 9px; font-size:11px; margin-top:4px; border-radius:7px;">取り消す</button></div></div>`).join('') || '<p class="muted" style="text-align:center; padding:20px 0;">まだ精算履歴はありません</p>'}
+
+          <div class="card list-card">
+            <div class="list-card-header">
+              <h2>精算履歴</h2>
+              <span class="muted" style="font-size:11px;">${filteredSettlements.length}件</span>
+            </div>
+            <div class="list-card-body" style="max-height: 36vh;">
+              ${filteredSettlements.map(s => `<div class="expense"><div class="expense-left"><div class="cat-avatar" style="background:#EBF7F2; color:#1F6E50; border-color:#D2EFE3;">✓</div><div><b class="break-text" style="font-size:14px;">${esc(name(s.from_user_id))} → ${esc(name(s.to_user_id))}</b><div class="muted" style="font-size:11px;">${new Date(s.settled_at).toLocaleDateString('ja-JP')}</div></div></div><div class="expense-right"><b style="font-size: 15px; font-variant-numeric:tabular-nums;">${yen(s.amount)}</b><br><button class="undo-settle ghost" data-id="${s.id}" style="color:#C43E57; padding:3px 9px; font-size:11px; margin-top:4px; border-radius:7px;">取り消す</button></div></div>`).join('') || '<p class="muted" style="text-align:center; padding:20px 0;">まだ精算履歴はありません</p>'}
+            </div>
           </div>
-        </div>
+        `}
       </section>
 
       <!-- サブ機能①：🍳 今日のAI献立提案 -->
@@ -1832,10 +2006,10 @@ async function render(isInitial = false) {
         <div class="card">
           <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px;">
             <h2 style="margin: 0;">記録を追加</h2>
-            <button id="btnUtilScan" type="button" class="ghost" style="padding: 7px 12px; font-size: 12px; background: #FCEEF1; color: #C43E57; border-color: #F1D9E0; border-radius: 999px; font-weight: 700; white-space: nowrap; flex-shrink: 0;">📷 画像から読込</button>
-            <input type="file" id="utilPhotoInput" accept="image/*" style="display:none;">
+            <button id="btnUtilScan" type="button" class="ghost" style="padding: 7px 12px; font-size: 12px; background: #FCEEF1; color: #C43E57; border-color: #F1D9E0; border-radius: 999px; font-weight: 700; white-space: nowrap; flex-shrink: 0;">📷 画像読込 (複数OK)</button>
+            <input type="file" id="utilPhotoInput" accept="image/*" multiple style="display:none;">
           </div>
-          <div id="utilScanStatus" class="muted" style="font-size: 11.5px; margin-bottom: 8px;">検針票・請求書・電気/ガス/水道アプリのスクショから自動入力できます</div>
+          <div id="utilScanStatus" class="muted" style="font-size: 11.5px; margin-bottom: 8px;">検針票・請求書・アプリのスクショを複数枚まとめて選んでも月ごとに自動仕分けします</div>
           <div id="utilScanBatchWrap" style="display: none; background: #FCF8F9; border: 1px solid #F1D9E0; border-radius: 14px; padding: 12px; margin-bottom: 12px;"></div>
           <div style="display: flex; gap: 6px; margin-top: 6px;">
             <input type="month" id="utilMonth" class="field" style="margin:0; flex:1;" value="${new Date().toISOString().slice(0,7)}">
@@ -2338,7 +2512,7 @@ async function render(isInitial = false) {
         <button id="out" class="ghost full" style="background:#fff; color:#665C62; margin-top: 6px; padding: 13px;">ログアウト</button>
 
         <div style="text-align: center; margin-top: 24px; font-size: 11px; color: #988D93; font-weight: 600;">
-          PairPocket v1.28.0
+          PairPocket v1.29.0
         </div>
       </section>
 
@@ -2403,8 +2577,14 @@ async function render(isInitial = false) {
             <p class="muted" style="margin-top: 0; font-size: 11px;">品目ごとに負担割合をタップで切り替えできます。</p>
             <div id="receiptItemsList"></div>
           </div>
-          <div id="receiptFooter" style="display: none; border-top: 1px solid #EDE8EB; padding-top: 14px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
+          <div id="receiptFooter" style="display: none; border-top: 1px solid #EDE8EB; padding-top: 12px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px;">
+              <span style="font-size: 12px; font-weight: 700; color: #665C62; white-space: nowrap;">AI自動カテゴリ</span>
+              <select id="receiptAutoCat" class="field" style="margin: 0; width: 146px; padding: 7px 10px; font-size: 12.5px; font-weight: 700;">
+                ${['食費', '外食', '生活', '家賃', '光熱費', '交通', '娯楽', '旅行', 'その他'].map(x => `<option value="${x}" ${(pendingReceiptCategory || '食費') === x ? 'selected' : ''}>${x}</option>`).join('')}
+              </select>
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
               <span style="font-weight: 700; color: #665C62; font-size: 13px;">相手への請求額</span>
               <b id="receiptTotalAmount" style="color: #E2556F; font-size: 24px; font-variant-numeric:tabular-nums;">¥0</b>
             </div>
@@ -3423,7 +3603,7 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
     q('#smartInputModal').style.display = 'none';
   });
 
-  // ★ トップ画面の「🎙️ 音声で追加」ボタン：押した瞬間に録音開始 → もう一度押すと直接AI解析＆自動登録！
+  // ★ トップ画面の「🎙️ 音声入力」ボタン：押した瞬間に録音開始 → もう一度押すと直接AI解析＆入力欄へ反映＋文章確認ボックス表示
   q('#btnQuickVoice')?.addEventListener('click', async () => {
     if (isTranscribing) return;
     if (isListening) {
@@ -3431,6 +3611,48 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
       return;
     }
     await startVoiceRecording(true);
+  });
+
+  // ★ 音声認識テキスト確認・文章修正パネルのイベント
+  q('#btnDismissVoiceBox')?.addEventListener('click', () => {
+    pendingVoiceDetail = null;
+    render(false);
+  });
+
+  q('#btnReanalyzeVoiceText')?.addEventListener('click', async () => {
+    const editedText = val('#voiceEditTranscript').trim();
+    if (!editedText) return showToast('⚠️ 修正後の文章を入力してください', true);
+    const btn = q('#btnReanalyzeVoiceText');
+    isReanalyzingVoice = true;
+    if (btn) { btn.textContent = '🤖 再計算中…'; btn.disabled = true; }
+    try {
+      const prompt = `以下の文章からペアの支出情報を抽出しJSON配列のみ出力せよ。
+ルール:
+- title: 品目・内容（例：「カフェ」「スーパー」）
+- totalAmount: 支払った総額(整数、わかる場合。不明ならclaimAmountと同額)
+- claimAmount: 「立て替えた人が相手に請求する金額(整数)」。割り勘・折半や特に指定がない共有支出は支払総額の半分(50%)、相手の分を全額立て替えた場合は100%にする。
+- splitText: 「2人で割り勘 (50%)」「相手分を全額立替 (100%)」などの計算内訳説明
+- payer: 話し手(私)が払ったなら"me"、相手(${partnerName})が払ったなら"partner"。特に言及がなければ"me"。
+- category: 必ず ["食費","外食","生活","家賃","光熱費","交通","娯楽","旅行","その他"] の中から最も適切なものを自動判別して選ぶこと。
+- note: 補足メモ
+出力例: [{"title":"カフェ","totalAmount":1400,"claimAmount":700,"splitText":"2人で割り勘 (50%)","payer":"me","category":"外食","note":"1,400円の割り勘"}]
+
+文章：${editedText}`;
+      const resText = await callGeminiAPI([{ text: prompt }], true);
+      const parsed = JSON.parse(resText);
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        showToast('⚠️ 金額を読み取れませんでした。例：「スーパー3200円割り勘」のように修正してください', true);
+        return;
+      }
+      const ok = applyParsedVoiceItems(parsed, editedText, partnerUid);
+      if (!ok) showToast('⚠️ 有効な金額を読み取れませんでした', true);
+    } catch (err: any) {
+      alert(err?.message || '再計算に失敗しました');
+    } finally {
+      isReanalyzingVoice = false;
+      const b = q('#btnReanalyzeVoiceText');
+      if (b) { b.textContent = '🔄 文章で再計算・反映'; b.disabled = false; }
+    }
   });
 
   // ★ モーダル内の音声入力ボタン：録音 → Geminiで文字起こし → 自動でAI解析
@@ -3892,26 +4114,75 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
     };
   });
 
-  // レシート読み込み
+  // レシート読み込み（複数枚一括＆AI自動カテゴリ判別対応）
   q('#btnReceipt')?.addEventListener('click', () => q('#receiptInput')?.click());
   q('#receiptInput')?.addEventListener('change', async (e: any) => {
-    const file = e.target.files[0];
-    if (!file) return;
+    const files: File[] = Array.from(e.target.files || []).slice(0, 8);
+    if (files.length === 0) return;
 
     q('#receiptModal').style.display = 'flex';
-    q('#receiptLoading').style.display = 'block';
-    if(q('#receiptItemsWrap')) q('#receiptItemsWrap').style.display = 'none';
-    if(q('#receiptFooter')) q('#receiptFooter').style.display = 'none';
-    
+    const loadingEl = q('#receiptLoading');
+    if (loadingEl) {
+      loadingEl.style.display = 'block';
+      loadingEl.innerHTML = `<div style="font-size: 36px; margin-bottom: 12px;">📷</div>AIで${files.length > 1 ? `${files.length}枚のレシートをまとめて` : 'レシートを'}読み取り中…`;
+    }
+    if (q('#receiptItemsWrap')) q('#receiptItemsWrap').style.display = 'none';
+    if (q('#receiptFooter')) q('#receiptFooter').style.display = 'none';
+
     try {
-      const base64 = await compressImageToBase64(file, 800);
-      const text = await callGeminiAPI([
-        { text: "レシートの品目と金額のみをJSON配列で出力。小計・合計は除外。JSON以外出力禁止。\n[{\"name\":\"品名\",\"price\":100}]" },
-        { inlineData: { mimeType: 'image/jpeg', data: base64 } }
-      ], true);
-      const items = JSON.parse(text);
-      if (!Array.isArray(items)) throw new Error('レシートの形式を読み取れませんでした');
-      receiptState = items.map((i:any) => ({...i, split: 'half'}));
+      const validCats = ['食費', '外食', '生活', '家賃', '光熱費', '交通', '娯楽', '旅行', 'その他'];
+      const allItems: { name: string; price: number; split: 'mine' | 'half' | 'partner' }[] = [];
+      const detectedCats: string[] = [];
+      const detectedStores: string[] = [];
+
+      // 4枚ずつチャンク処理してAPIサイズ上限を回避しつつ複数レシートを完全統合
+      const chunkSize = 4;
+      for (let i = 0; i < files.length; i += chunkSize) {
+        const chunk = files.slice(i, i + chunkSize);
+        if (files.length > chunkSize && loadingEl) {
+          loadingEl.innerHTML = `<div style="font-size: 36px; margin-bottom: 12px;">📷</div>AIでレシートを読み取り中… (${Math.min(i + chunk.length, files.length)}/${files.length}枚)`;
+        }
+        const parts: any[] = [{
+          text: `添付された${chunk.length}枚のレシート画像から、すべての品目と金額、および最も適切な用途カテゴリを抽出しJSONオブジェクトのみ出力せよ。小計・合計・消費税行・お釣りは除外。
+ルール:
+- category: 必ず ["食費","外食","生活","家賃","光熱費","交通","娯楽","旅行","その他"] の中から最も適切なものを1つ選ぶ（スーパー・食材→食費、飲食店・カフェ→外食、ドラッグストア・日用品→生活）。
+- stores: 読み取れた店名の配列（分かれば短い名前、不明なら空配列）。
+- items: 全レシート分の品目配列 [{"name":"品名","price":100}]（金額は整数）。
+JSON以外出力禁止。`
+        }];
+        for (const f of chunk) {
+          const base64 = await compressImageToBase64(f, 800);
+          parts.push({ inlineData: { mimeType: 'image/jpeg', data: base64 } });
+        }
+        const text = await callGeminiAPI(parts, true);
+        const parsedObj = JSON.parse(text);
+        const rawItems = Array.isArray(parsedObj) ? parsedObj : (parsedObj?.items || []);
+        if (Array.isArray(rawItems)) {
+          rawItems.forEach((it: any) => {
+            const price = Math.round(Number(it?.price) || 0);
+            if (price > 0 && it?.name) {
+              allItems.push({ name: String(it.name).trim(), price, split: 'half' });
+            }
+          });
+        }
+        if (typeof parsedObj?.category === 'string' && validCats.includes(parsedObj.category)) {
+          detectedCats.push(parsedObj.category);
+        }
+        if (Array.isArray(parsedObj?.stores)) {
+          parsedObj.stores.forEach((st: any) => {
+            if (typeof st === 'string' && st.trim()) detectedStores.push(st.trim());
+          });
+        }
+      }
+
+      if (allItems.length === 0) throw new Error('レシートから品目と金額を読み取れませんでした');
+      receiptState = allItems;
+      pendingReceiptCategory = detectedCats[0] || '食費';
+      const uniqStores = Array.from(new Set(detectedStores));
+      pendingReceiptTitle = uniqStores.length === 1
+        ? `🧾 ${uniqStores[0]} (${allItems.length}品)`
+        : (files.length > 1 ? `🧾 レシート${files.length}枚 (${allItems.length}品)` : `🧾 レシート (${allItems.length}品)`);
+      if (q('#receiptAutoCat')) q('#receiptAutoCat').value = pendingReceiptCategory;
       renderReceiptItems();
     } catch (err: any) {
       alert(err.message);
@@ -3928,24 +4199,37 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
       if(i.split === 'partner') total += i.price;
     });
     pendingReceiptItems = receiptState.map(i => ({ ...i }));
+    const chosenCat = val('#receiptAutoCat') || pendingReceiptCategory || '食費';
+    pendingReceiptCategory = chosenCat;
     const newAmt = Math.round(total).toString();
-    const newTitle = val('#title').trim() || `🧾 レシート (${pendingReceiptItems.length}品)`;
+    const newTitle = val('#title').trim() || pendingReceiptTitle || `🧾 レシート (${pendingReceiptItems.length}品)`;
     q('#amount').value = newAmt;
     q('#title').value = newTitle;
+    if (q('#cat')) q('#cat').value = chosenCat;
     q('#receiptModal').style.display = 'none';
     render(false);
-    showToast('📝 仕分けを反映しました（内訳も保存されます）'); 
+    showToast(`📝 仕分け＆カテゴリ「${chosenCat}」を反映しました！`); 
   });
 
   q('#monthSelect')?.addEventListener('change', (e: any) => { currentMonth = e.target.value; render(); });
+  document.querySelectorAll('.history-mode-btn').forEach((b: any) => {
+    b.onclick = () => {
+      historyViewMode = b.dataset.mode === 'chart' ? 'chart' : 'timeline';
+      render(false);
+    };
+  });
   document.querySelectorAll('[data-op]').forEach((b: any) => { b.onclick = (e: Event) => { e.preventDefault(); const input = q('#amount'); input.value += b.dataset.op; showCalc(); input.focus(); }; });
   document.querySelectorAll('[data-plus]').forEach((b: any) => { b.onclick = (e: Event) => { e.preventDefault(); const n = calc(); q('#amount').value = String((Number.isFinite(n) ? n : 0) + Number(b.dataset.plus)); showCalc(); q('#amount').focus(); }; });
 
   if (q('#clear')) q('#clear').onclick = (e: Event) => {
     e.preventDefault();
     pendingReceiptItems = [];
+    pendingReceiptCategory = '';
+    pendingReceiptTitle = '';
     pendingVoiceDetail = null;
     q('#amount').value = '';
+    if (q('#title')) q('#title').value = '';
+    if (q('#cat')) q('#cat').value = '';
     showCalc();
     render(false);
     q('#amount').focus();
@@ -3954,51 +4238,67 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
 
   q('#utilModeToggle')?.addEventListener('click', () => { utilViewMode = utilViewMode === 'trend' ? 'average' : 'trend'; render(); });
 
-  // 💧 水道・光熱費：検針票・請求書・明細スクショからAI自動読取
+  // 💧 水道・光熱費：検針票・請求書・明細スクショから複数枚まとめてAI自動読取＆月別仕分け
   q('#btnUtilScan')?.addEventListener('click', () => {
     if (isScanningUtil) return;
     q('#utilPhotoInput')?.click();
   });
 
   q('#utilPhotoInput')?.addEventListener('change', async (e: any) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files: File[] = Array.from(e.target.files || []).slice(0, 10);
+    if (files.length === 0) return;
     isScanningUtil = true;
     pendingUtilScanItems = [];
     const btn = q('#btnUtilScan');
     const statusEl = q('#utilScanStatus');
     const batchWrap = q('#utilScanBatchWrap');
     if (btn) { btn.textContent = '🤖 解析中…'; btn.disabled = true; }
-    if (statusEl) { statusEl.textContent = 'AIが画像から請求月・種別・金額を読み取っています…'; statusEl.style.color = '#E2556F'; }
+    if (statusEl) { statusEl.textContent = `AIが${files.length > 1 ? `${files.length}枚の画像から月別・種別ごとに` : '画像から請求月・種別・金額を'}読み取っています…`; statusEl.style.color = '#E2556F'; }
     if (batchWrap) batchWrap.style.display = 'none';
 
     try {
-      const base64Data = await compressImageToBase64(file, 900);
       const todayYM = new Date().toISOString().slice(0, 7);
-      const prompt = `この画像は水道代・電気代・ガス代などの検針票、請求書、またはアプリの料金明細スクリーンショットです。
-含まれている請求データをすべて抽出し、JSONオブジェクトのみ出力せよ。
+      const collected: { type: 'water' | 'energy'; month: string; amount: number; note: string }[] = [];
+      const chunkSize = 4;
+
+      for (let i = 0; i < files.length; i += chunkSize) {
+        const chunk = files.slice(i, i + chunkSize);
+        if (files.length > chunkSize && statusEl) {
+          statusEl.textContent = `AIが画像を解析中… (${Math.min(i + chunk.length, files.length)}/${files.length}枚)`;
+        }
+        const prompt = `添付された${chunk.length}枚の画像は水道代・電気代・ガス代などの検針票、請求書、またはアプリの料金明細スクリーンショットです。
+すべての画像から請求データを1件ずつ漏らさず抽出し、必ず対象年月ごとに分けてJSONオブジェクトのみ出力せよ。
 ルール:
 - typeは水道・下水道なら"water"、電気・ガス・光熱費なら"energy"。
-- monthは対象年月を"YYYY-MM"形式（例:"${todayYM}"）で出力。年が省略されている場合は直近の年月（現在:${todayYM}）を推測すること。
+- monthは対象年月を"YYYY-MM"形式（例:"${todayYM}"）で出力。年が省略されている場合は直近の年月（現在:${todayYM}）を推測すること。複数月が載っている場合は月ごとに別アイテムにすること。
 - amountは請求金額（税込合計の整数、カンマや円は不要）。
 - noteは「電気代」「ガス代」「上下水道」「電気＋ガス」など短い内訳ラベル（10文字以内）。
 - 読み取れない場合は {"items":[]} を出力せよ。
-出力例: {"items":[{"type":"energy","month":"2026-11","amount":6480,"note":"電気代"}]}`;
+出力例: {"items":[{"type":"energy","month":"2026-10","amount":5820,"note":"電気代"},{"type":"water","month":"2026-11","amount":3400,"note":"水道代"}]}`;
 
-      const resText = await callGeminiAPI([
-        { text: prompt },
-        { inlineData: { mimeType: 'image/jpeg', data: base64Data } }
-      ], true);
-      const parsedObj = JSON.parse(resText);
-      const rawItems = Array.isArray(parsedObj) ? parsedObj : (parsedObj?.items || []);
-      const items = rawItems
-        .map((it: any) => ({
-          type: (it?.type === 'water' ? 'water' : 'energy') as 'water' | 'energy',
-          month: typeof it?.month === 'string' && /^\d{4}-\d{2}$/.test(it.month) ? it.month : todayYM,
-          amount: Math.round(Number(it?.amount) || 0),
-          note: typeof it?.note === 'string' ? it.note.trim() : ''
-        }))
-        .filter((it: any) => it.amount > 0);
+        const parts: any[] = [{ text: prompt }];
+        for (const f of chunk) {
+          const base64Data = await compressImageToBase64(f, 900);
+          parts.push({ inlineData: { mimeType: 'image/jpeg', data: base64Data } });
+        }
+
+        const resText = await callGeminiAPI(parts, true);
+        const parsedObj = JSON.parse(resText);
+        const rawItems = Array.isArray(parsedObj) ? parsedObj : (parsedObj?.items || []);
+        rawItems.forEach((it: any) => {
+          const amt = Math.round(Number(it?.amount) || 0);
+          if (amt <= 0) return;
+          collected.push({
+            type: (it?.type === 'water' ? 'water' : 'energy') as 'water' | 'energy',
+            month: typeof it?.month === 'string' && /^\d{4}-\d{2}$/.test(it.month) ? it.month : todayYM,
+            amount: amt,
+            note: typeof it?.note === 'string' ? it.note.trim() : ''
+          });
+        });
+      }
+
+      // 月別（新しい順）にソート
+      const items = collected.sort((a, b) => b.month.localeCompare(a.month) || a.type.localeCompare(b.type));
 
       if (items.length === 0) {
         if (statusEl) { statusEl.textContent = '⚠️ 金額や明細を読み取れませんでした。明るい場所で撮り直すか、スクショをお試しください'; statusEl.style.color = '#C43E57'; }
@@ -4013,41 +4313,63 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
       if (q('#utilAmount')) q('#utilAmount').value = String(first.amount);
       if (q('#utilNote')) q('#utilNote').value = first.note || '';
 
-      if (items.length === 1) {
+      if (items.length === 1 && files.length === 1) {
         if (statusEl) {
           statusEl.textContent = `✅ 読取完了：${first.month} ${first.type === 'water' ? '水道代' : '光熱費'}${first.note ? `(${first.note})` : ''} ${yen(first.amount)} を入力欄に反映しました！`;
           statusEl.style.color = '#1F6E50';
         }
         showToast('📷 画像から金額を入力欄に反映しました！');
       } else {
+        // 月ごとにグループ化して表示
+        const byMonth: Record<string, { item: any; idx: number }[]> = {};
+        items.forEach((it, idx) => {
+          if (!byMonth[it.month]) byMonth[it.month] = [];
+          byMonth[it.month].push({ item: it, idx });
+        });
+        const monthKeys = Object.keys(byMonth).sort().reverse();
+
         if (statusEl) {
-          statusEl.textContent = `✅ ${items.length}件の料金を読み取りました！まとめて追加できます。`;
+          statusEl.textContent = `✅ ${files.length}枚の画像から ${monthKeys.length}ヶ月分・計${items.length}件を月別に自動仕分けしました！`;
           statusEl.style.color = '#1F6E50';
         }
         if (batchWrap) {
           batchWrap.style.display = 'block';
           batchWrap.innerHTML = `
-            <div style="font-size:11.5px; font-weight:700; color:#C43E57; margin-bottom:8px;">📷 画像から検出した${items.length}件の料金</div>
-            ${items.map((it: any) => `
-              <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px solid #F1D9E0; font-size:12.5px;">
-                <span><b>${it.type === 'water' ? '💧 水道代' : '⚡ 光熱費'}</b>${it.note ? ` (${esc(it.note)})` : ''} <span class="muted">${it.month}</span></span>
-                <b style="font-variant-numeric:tabular-nums;">${yen(it.amount)}</b>
+            <div style="font-size:11.5px; font-weight:800; color:#C43E57; margin-bottom:8px;">📷 月別に自動仕分けした料金（${monthKeys.length}ヶ月・${items.length}件）</div>
+            ${monthKeys.map(m => `
+              <div style="margin-bottom:8px; background:#fff; border:1px solid #F1D9E0; border-radius:10px; padding:8px 10px;">
+                <div style="font-size:11.5px; font-weight:800; color:#211C1F; margin-bottom:4px;">📅 ${m.split('-')[0]}年${parseInt(m.split('-')[1], 10)}月</div>
+                ${byMonth[m].map(({ item: it, idx }) => `
+                  <label style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:5px 0; border-top:1px solid #F7EEF1; font-size:12.5px; cursor:pointer;">
+                    <span style="display:flex; align-items:center; gap:6px; min-width:0;">
+                      <input type="checkbox" class="util-scan-check" data-idx="${idx}" checked style="width:15px; height:15px; accent-color:#E2556F; flex-shrink:0;">
+                      <span><b>${it.type === 'water' ? '💧 水道代' : '⚡ 光熱費'}</b>${it.note ? ` <span class="muted">(${esc(it.note)})</span>` : ''}</span>
+                    </span>
+                    <b style="font-variant-numeric:tabular-nums; white-space:nowrap;">${yen(it.amount)}</b>
+                  </label>
+                `).join('')}
               </div>
             `).join('')}
-            <button id="btnAddAllScannedUtils" type="button" class="primary full" style="margin-top:10px; padding:10px; font-size:13px;">この${items.length}件をまとめて記録する</button>
+            <button id="btnAddAllScannedUtils" type="button" class="primary full" style="margin-top:6px; padding:11px; font-size:13px;">チェックした料金を月別にまとめて記録する</button>
           `;
           q('#btnAddAllScannedUtils')?.addEventListener('click', () => {
+            const checkedIndices = Array.from(document.querySelectorAll('.util-scan-check'))
+              .filter((cb: any) => cb.checked)
+              .map((cb: any) => Number(cb.dataset.idx));
+            if (checkedIndices.length === 0) return showToast('⚠️ 記録する項目にチェックを入れてください', true);
             const utils = getSharedList('utils');
-            pendingUtilScanItems.forEach((it, idx) => {
-              utils.push({ id: `${Date.now()}_${idx}`, month: it.month, type: it.type, amount: it.amount, note: it.note || '' });
+            checkedIndices.forEach((idx, order) => {
+              const it = pendingUtilScanItems[idx];
+              if (!it) return;
+              utils.push({ id: `${Date.now()}_${order}`, month: it.month, type: it.type, amount: it.amount, note: it.note || '' });
             });
             saveSharedList('utils', utils);
             pendingUtilScanItems = [];
-            showToast(`💧 ${items.length}件まとめて記録しました！`);
+            showToast(`💧 ${checkedIndices.length}件を月別にまとめて記録しました！`);
             render();
           });
         }
-        showToast(`📷 ${items.length}件の料金を読み取りました！`);
+        showToast(`📷 ${monthKeys.length}ヶ月分（${items.length}件）を月別に仕分けました！`);
       }
     } catch (err: any) {
       if (statusEl) { statusEl.textContent = `⚠️ ${err?.message || '解析に失敗しました'}`; statusEl.style.color = '#C43E57'; }
@@ -4055,7 +4377,7 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
     } finally {
       isScanningUtil = false;
       e.target.value = '';
-      if (btn) { btn.textContent = '📷 画像から読込'; btn.disabled = false; }
+      if (btn) { btn.textContent = '📷 画像読込 (複数OK)'; btn.disabled = false; }
     }
   });
 
@@ -4679,7 +5001,10 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
   
   q('#out')?.addEventListener('click', logout);
   q('#amount')?.addEventListener('input', showCalc);
-  q('#saveTop')?.addEventListener('click', save);
+  q('#saveTop')?.addEventListener('click', () => save());
+  document.querySelectorAll('.quick-cat-save').forEach((b: any) => {
+    b.onclick = () => save(b.dataset.cat);
+  });
   
   q('#settleBtn')?.addEventListener('click', () => {
     const inputAmt = Number(val('#settleAmount'));
@@ -4759,13 +5084,14 @@ function settle(x: any) {
   });
 }
 
-function save() {
+function save(quickCat?: string) {
   const amount = calc();
-  if (!Number.isFinite(amount)) return showToast('⚠️ 金額または計算式を確認してください', true);
+  if (!Number.isFinite(amount) || amount <= 0) return showToast('⚠️ 金額または計算式を確認してください', true);
   
-  const title = val('#title').trim() || '支出';
+  const chosenCat = (typeof quickCat === 'string' && quickCat) ? quickCat : (val('#cat') || 'その他');
+  const title = val('#title').trim() || ((typeof quickCat === 'string' && quickCat) ? quickCat : (val('#cat') || '支出'));
   const payerId = val('#payer');
-  const cat = val('#cat') || 'その他';
+  const cat = chosenCat;
   const date = getToday();
   const memoPayload = pendingReceiptItems.length > 0
     ? JSON.stringify({ type: 'receipt', items: pendingReceiptItems })
@@ -4785,12 +5111,15 @@ function save() {
   });
 
   pendingReceiptItems = [];
+  pendingReceiptCategory = '';
+  pendingReceiptTitle = '';
   pendingVoiceDetail = null;
   q('#amount').value = ''; 
   q('#title').value = ''; 
+  if (q('#cat')) q('#cat').value = '';
   showCalc(); 
   render(); 
-  showToast('✅ 追加しました！');
+  showToast(`✅ 「${title} (${yen(amount)})」を追加しました！`);
 
   supabase.rpc('add_shared_expense', {
     input_pair_id: pair, input_title: title, input_amount: amount, input_payer_id: payerId, input_category: cat, input_expense_date: date, input_memo: memoPayload
