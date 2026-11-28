@@ -86,6 +86,10 @@ let pendingVoiceDetail: { type: 'voice', rawText: string, note: string, totalAmo
 // 💧 水道・光熱費 AI画像読込用の状態
 let isScanningUtil = false;
 let pendingUtilScanItems: { type: 'water' | 'energy', month: string, amount: number, note?: string }[] = [];
+// 🗂️ 暮らし情報メモ・✈️ 旅行・🛒 買い物リスト用の状態
+let vaultFilter = 'all';
+let isScanningVault = false;
+let activeTripId = '';
 
 // 🔐 管理者モード用の状態（パスワード013000認証つき）
 let isAdminMode = false;
@@ -496,7 +500,7 @@ async function handleVoiceStop() {
 
 // モーダル表示中・録音中・10秒タイマー中・画像解析中など、再描画すると操作が途切れる状態か
 function isUiBusy() {
-  if (isListening || isTranscribing || isScanningUtil || timerGameState === 'running') return true;
+  if (isListening || isTranscribing || isScanningUtil || isScanningVault || timerGameState === 'running') return true;
   return ['#editModal', '#receiptModal', '#receiptDetailModal', '#smartInputModal', '#aiReportModal']
     .some(id => q(id)?.style.display === 'flex');
 }
@@ -507,7 +511,7 @@ async function processAutoSubs() {
   isProcessingSubs = true;
 
   try {
-    const subs = JSON.parse(localStorage.getItem(`subs_${pair}`) || '[]');
+    const subs = getSharedList('subs');
     let addedNames = [];
     const d = new Date();
     d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
@@ -539,7 +543,7 @@ async function processAutoSubs() {
     }
     
     if (addedNames.length > 0) {
-      localStorage.setItem(`subs_${pair}`, JSON.stringify(subs));
+      saveSharedList('subs', subs);
       await load();
       setTimeout(() => showToast(`🔄 自動追加: ${addedNames.join(', ')}`), 500);
       render(false);
@@ -600,7 +604,41 @@ function updateOnlineBadges() {
   });
 }
 
-// サーバーから取得したオンライン＆最新ゲーム状態を反映
+type SharedKey = 'subs' | 'utils' | 'tickets' | 'sched' | 'shop' | 'vault' | 'trips';
+const SHARED_KEYS: SharedKey[] = ['subs', 'utils', 'tickets', 'sched', 'shop', 'vault', 'trips'];
+const SHARED_LABELS: Record<SharedKey, string> = {
+  subs: 'サブスク',
+  utils: '水道・光熱費',
+  tickets: 'ご褒美チケット',
+  sched: 'ふたりの予定',
+  shop: '買い物リスト',
+  vault: '暮らし情報メモ',
+  trips: '旅行・イベント費'
+};
+
+function getSharedList(key: SharedKey): any[] {
+  if (!pair) return [];
+  try {
+    const raw = JSON.parse(localStorage.getItem(`${key}_${pair}`) || '[]');
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSharedList(key: SharedKey, items: any[], syncCloud = true) {
+  if (!pair) return;
+  localStorage.setItem(`${key}_${pair}`, JSON.stringify(items));
+  if (syncCloud) {
+    pushGamePatch({
+      [`shared_${key}`]: items,
+      shared_updated_key: key,
+      shared_updated_at: Date.now()
+    });
+  }
+}
+
+// サーバーから取得したオンライン・共有データ・最新ゲーム状態を反映
 function applyLivePayload(data: any, isFromPoll = true) {
   if (!data || typeof data !== 'object') return;
   const serverNow = Number(data.server_now_ms) || Date.now();
@@ -616,16 +654,66 @@ function applyLivePayload(data: any, isFromPoll = true) {
 
   const ver = Number(data.game_ver) || 0;
   const gs = data.game_state;
-  if (!gs || typeof gs !== 'object' || ver <= lastGameVer) return;
-
   const isFirstLoad = lastGameVer === 0;
+
+  if (!gs || typeof gs !== 'object') return;
+
+  // ① 初回ロード時の既存ローカルデータ自動クラウド移行 ＆ クラウド共有リスト同期
+  let sharedChanged = false;
+  const initialUploadPatch: Record<string, any> = {};
+  if (ver > lastGameVer || isFirstLoad) {
+    SHARED_KEYS.forEach(k => {
+      const cloudVal = gs[`shared_${k}`];
+      if (Array.isArray(cloudVal)) {
+        const localStr = localStorage.getItem(`${k}_${pair}`) || '[]';
+        const cloudStr = JSON.stringify(cloudVal);
+        if (localStr !== cloudStr) {
+          localStorage.setItem(`${k}_${pair}`, cloudStr);
+          sharedChanged = true;
+        }
+      } else if (isFirstLoad) {
+        const localArr = getSharedList(k);
+        if (localArr.length > 0) {
+          initialUploadPatch[`shared_${k}`] = localArr;
+        }
+      }
+    });
+  }
+
+  if (Object.keys(initialUploadPatch).length > 0) {
+    pushGamePatch(initialUploadPatch);
+  }
+
+  if (ver <= lastGameVer) {
+    if (sharedChanged && !isUiBusy()) {
+      const activeTags = ['INPUT', 'TEXTAREA', 'SELECT'];
+      if (!activeTags.includes(document.activeElement?.tagName || '')) render(false);
+    }
+    return;
+  }
+
   lastGameVer = ver;
 
-  // 初回ロード時は古いゲーム更新トーストを出さない
   const fromPartner = gs.updated_by && gs.updated_by !== uid;
+  const isSharedUpdateOnly = !!gs.shared_updated_key && (Number(gs.shared_updated_at) || 0) >= (Number(gs.updated_at) || 0) - 50;
   const myName = members.find(m => m.user_id === uid)?.profiles?.display_name || '自分';
   const partnerName = members.find(m => m.user_id !== uid)?.profiles?.display_name || '相手';
   const partnerUid = members.find(m => m.user_id !== uid)?.user_id || '';
+
+  if (sharedChanged) {
+    const activeTags = ['INPUT', 'TEXTAREA', 'SELECT'];
+    const isTyping = activeTags.includes(document.activeElement?.tagName || '');
+    if (!isTyping && !isUiBusy()) {
+      render(false);
+    } else {
+      pendingSyncRender = true;
+    }
+    if (isFromPoll && !isFirstLoad && fromPartner && gs.shared_updated_key) {
+      const lbl = SHARED_LABELS[gs.shared_updated_key as SharedKey] || '共有データ';
+      showToast(`☁️ ${partnerName}が「${lbl}」を更新しました`);
+    }
+  }
+  if (isSharedUpdateOnly && !isFirstLoad) return;
 
   if (gs.mode && ['sync', 'timer', 'balloon', 'ttt', 'quiz', 'bomb', 'react'].includes(gs.mode)) {
     miniGameMode = gs.mode;
@@ -736,7 +824,7 @@ function applyLivePayload(data: any, isFromPoll = true) {
     evaluateSyncGame(myName, partnerName, true);
   }
 
-  if (isFromPoll && !isFirstLoad && fromPartner && currentTab !== 'minigame') {
+  if (isFromPoll && !isFirstLoad && fromPartner && !isSharedUpdateOnly && currentTab !== 'minigame') {
     showToast(`🎮 ${partnerName}がミニゲームを操作しました（☰メニュー→ミニゲーム）`);
   }
 }
@@ -785,7 +873,7 @@ function scheduleLivePolling() {
     clearInterval(livePollTimer);
     livePollTimer = null;
   }
-  const intervalMs = liveMissingLogged ? 30000 : (currentTab === 'minigame' ? 800 : 4000);
+  const intervalMs = liveMissingLogged ? 30000 : (currentTab === 'minigame' ? 800 : (currentTab === 'shop' ? 1500 : 4000));
   livePollTimer = setInterval(() => {
     if (pair && uid && document.visibilityState === 'visible') {
       pollLiveState(true);
@@ -995,7 +1083,7 @@ async function load() {
 
 function setTab(tab: string) {
   currentTab = tab;
-  ['entry', 'home', 'history', 'settings', 'utilities', 'schedule', 'minigame', 'recipe', 'tickets'].forEach(x => {
+  ['entry', 'home', 'history', 'settings', 'utilities', 'schedule', 'minigame', 'recipe', 'tickets', 'shop', 'vault', 'trips'].forEach(x => {
     const el = q('#sec-' + x);
     if (el) el.style.display = (x === tab) ? 'block' : 'none';
   });
@@ -1011,7 +1099,7 @@ function setTab(tab: string) {
   });
   if (pair && uid) {
     scheduleLivePolling();
-    if (tab === 'minigame') pollLiveState(true);
+    if (['minigame', 'shop', 'vault', 'trips', 'schedule', 'utilities', 'tickets'].includes(tab)) pollLiveState(true);
   }
 }
 
@@ -1064,13 +1152,29 @@ async function render(isInitial = false) {
   const partnerMember = members.find(m => m.user_id !== uid);
   const partnerName = partnerMember?.profiles?.display_name || '相手';
   
-  const subs = JSON.parse(localStorage.getItem(`subs_${pair}`) || '[]');
-  const utils = JSON.parse(localStorage.getItem(`utils_${pair}`) || '[]');
-  const tickets = JSON.parse(localStorage.getItem(`tickets_${pair}`) || '[]');
-  const schedules = JSON.parse(localStorage.getItem(`sched_${pair}`) || '[]').map((s:any) => ({
+  const subs = getSharedList('subs');
+  const utils = getSharedList('utils');
+  const tickets = getSharedList('tickets');
+  const schedules = getSharedList('sched').map((s:any) => ({
     ...s, startDate: s.startDate || s.date, endDate: s.endDate || s.date,
     startTime: s.startTime || '', endTime: s.endTime || '', recurrence: s.recurrence || 'none'
   }));
+  const shopItems = getSharedList('shop');
+  const uncheckedShop = shopItems.filter((i: any) => !i.done);
+  const checkedShop = shopItems.filter((i: any) => i.done);
+  const orderedShopItems = [...uncheckedShop, ...checkedShop];
+
+  const vaultItems = getSharedList('vault');
+  const vaultCats = ['すべて', 'Wi-Fi・通信', 'ゴミ出し', '契約・賃貸', '家電・保証', 'カギ・暗証番号', 'その他'];
+  const filteredVaultItems = vaultFilter === 'すべて'
+    ? vaultItems
+    : vaultItems.filter((v: any) => v.category === vaultFilter);
+
+  const trips = getSharedList('trips');
+  if (!activeTripId || !trips.some((t: any) => t.id === activeTripId)) {
+    activeTripId = trips[0]?.id || '';
+  }
+  const activeTrip = trips.find((t: any) => t.id === activeTripId) || null;
 
   const utilsMap: Record<string, {water: number, energy: number}> = {};
   utils.forEach((u: any) => {
@@ -1286,7 +1390,19 @@ async function render(isInitial = false) {
             <span style="color:#988D93;">›</span>
           </button>
 
-          <div class="muted" style="margin-bottom: 8px; font-size: 11px; font-weight: 700; letter-spacing: 0.04em;">暮らしの管理</div>
+          <div class="muted" style="margin-bottom: 8px; font-size: 11px; font-weight: 700; letter-spacing: 0.04em;">暮らしの管理 <span style="font-weight:600; color:#15803d;">☁️ 2台同期</span></div>
+          <button data-nav="shop" class="drawer-item">
+            <span style="display:flex; align-items:center; gap:10px;"><span style="width:32px; height:32px; border-radius:9px; background:#FCEEF1; display:inline-flex; align-items:center; justify-content:center; font-size:16px;">🛒</span> 買い物リスト${uncheckedShop.length > 0 ? ` <span style="background:#E2556F; color:#fff; font-size:10px; padding:1px 6px; border-radius:999px; font-weight:800;">${uncheckedShop.length}</span>` : ''}</span>
+            <span style="color:#988D93;">›</span>
+          </button>
+          <button data-nav="trips" class="drawer-item">
+            <span style="display:flex; align-items:center; gap:10px;"><span style="width:32px; height:32px; border-radius:9px; background:#FFF4EB; display:inline-flex; align-items:center; justify-content:center; font-size:16px;">✈️</span> 旅行・イベント費</span>
+            <span style="color:#988D93;">›</span>
+          </button>
+          <button data-nav="vault" class="drawer-item">
+            <span style="display:flex; align-items:center; gap:10px;"><span style="width:32px; height:32px; border-radius:9px; background:#F3F0FF; display:inline-flex; align-items:center; justify-content:center; font-size:16px;">🗂️</span> 暮らし情報メモ</span>
+            <span style="color:#988D93;">›</span>
+          </button>
           <button data-nav="schedule" class="drawer-item">
             <span style="display:flex; align-items:center; gap:10px;"><span style="width:32px; height:32px; border-radius:9px; background:#EEF6FF; display:inline-flex; align-items:center; justify-content:center; font-size:16px;">📅</span> ふたりの予定カレンダー</span>
             <span style="color:#988D93;">›</span>
@@ -1742,6 +1858,313 @@ async function render(isInitial = false) {
         </div>
       </section>
 
+      <!-- サブ機能⑥：🛒 リアルタイム共有 買い物リスト -->
+      <section id="sec-shop" style="display: none;">
+        <div class="section-head">
+          <h2 class="section-title">🛒 買い物リスト</h2>
+          <span style="font-size:11.5px; font-weight:700; padding:5px 11px; border-radius:999px; background:${uncheckedShop.length > 0 ? '#FCEEF1' : '#EBF9F5'}; color:${uncheckedShop.length > 0 ? '#C43E57' : '#1F6E50'}; border:1px solid ${uncheckedShop.length > 0 ? '#F1D9E0' : '#CBEAD9'}; white-space:nowrap;">
+            ${uncheckedShop.length > 0 ? `残り ${uncheckedShop.length}点` : '✨ すべて完了'}
+          </span>
+        </div>
+
+        <div class="card" style="margin-top: 0;">
+          <div style="font-size:11.5px; color:#665C62; margin-bottom:8px;">☁️ リアルタイム同期中・チェック状態がふたりのスマホに即反映されます</div>
+          <input id="shopItemName" class="field" placeholder="買うものを入力（例：牛乳、卵、洗剤）" style="margin-top:0; margin-bottom:8px;">
+          <div style="display:flex; gap:6px;">
+            <select id="shopItemCat" class="field" style="margin:0; flex:1; min-width:0;">
+              <option value="スーパー">🥬 スーパー</option>
+              <option value="日用品">🧻 日用品</option>
+              <option value="ドラッグ">💊 ドラッグストア</option>
+              <option value="ネット">📦 ネット注文</option>
+              <option value="その他">🛍️ その他</option>
+            </select>
+            <button id="btnAddShopItem" type="button" class="primary" style="padding:0 18px; border-radius:12px; font-weight:800; white-space:nowrap; flex-shrink:0;">＋ 追加</button>
+          </div>
+        </div>
+
+        <div class="card list-card">
+          <div class="list-card-header">
+            <h2>買うもの一覧</h2>
+            <span class="muted" style="font-size:11px;">未購入 ${uncheckedShop.length} / 全${shopItems.length}件</span>
+          </div>
+          <div class="list-card-body">
+            ${orderedShopItems.map((item: any) => `
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:11px 0; border-bottom:1px solid #EDE8EB; opacity:${item.done ? '0.52' : '1'};">
+                <button type="button" class="toggle-shop-item" data-id="${item.id}" style="display:flex; align-items:center; gap:10px; flex:1; min-width:0; background:none; border:none; padding:0; text-align:left; cursor:pointer;">
+                  <span style="width:24px; height:24px; border-radius:8px; border:2px solid ${item.done ? '#E2556F' : '#D4C8CE'}; background:${item.done ? '#E2556F' : '#fff'}; color:#fff; display:inline-flex; align-items:center; justify-content:center; font-size:13px; font-weight:800; flex-shrink:0;">${item.done ? '✓' : ''}</span>
+                  <div style="min-width:0; flex:1;">
+                    <div style="font-size:14.5px; font-weight:700; color:#211C1F; ${item.done ? 'text-decoration:line-through;' : ''} word-break:break-word;">${esc(item.name)}</div>
+                    <div class="muted" style="font-size:11px; margin-top:2px;">
+                      <span style="background:#F7F4F6; border:1px solid #EDE8EB; padding:1px 6px; border-radius:6px;">${esc(item.cat || 'スーパー')}</span>
+                      ${item.addedBy ? ` · ${esc(name(item.addedBy))}` : ''}
+                    </div>
+                  </div>
+                </button>
+                <button type="button" class="del-shop-item ghost" data-id="${item.id}" style="padding:5px 9px; font-size:12px; color:#C43E57; border-radius:8px; flex-shrink:0;">×</button>
+              </div>
+            `).join('') || '<p class="muted" style="text-align:center; padding:24px 0;">買い物リストは空です<br><span style="font-size:11px;">AI献立提案からも材料を追加できます</span></p>'}
+          </div>
+        </div>
+
+        ${checkedShop.length > 0 ? `
+          <div class="card" style="background:#FCF8F9; border-color:#F1D9E0;">
+            <button id="btnShopToExpense" type="button" class="primary full" style="padding:12px; font-size:13.5px;">💰 買った${checkedShop.length}点を家計簿に記録する</button>
+            <button id="btnClearCheckedShop" type="button" class="ghost full" style="margin-top:8px; background:#fff; color:#665C62; font-size:12.5px;">🧹 チェック済みをリストから消去</button>
+          </div>
+        ` : ''}
+      </section>
+
+      <!-- サブ機能⑦：🗂️ ふたりの暮らし情報メモ（AI写真読取対応） -->
+      <section id="sec-vault" style="display: none;">
+        <div class="section-head">
+          <h2 class="section-title">🗂️ 暮らし情報メモ</h2>
+          <button id="btnVaultScan" type="button" class="ghost" style="padding:7px 12px; font-size:12px; background:#FCEEF1; color:#C43E57; border-color:#F1D9E0; border-radius:999px; font-weight:700; white-space:nowrap; flex-shrink:0;">📷 写真からAI入力</button>
+          <input type="file" id="vaultPhotoInput" accept="image/*" style="display:none;">
+        </div>
+
+        <div style="display:flex; flex-wrap:wrap; margin-bottom:10px;">
+          ${vaultCats.map(c => `<button type="button" class="chip-btn vault-filter-chip ${vaultFilter === c ? 'selected' : ''}" data-cat="${c}">${c}</button>`).join('')}
+        </div>
+
+        <div class="card" style="margin-top: 0;">
+          <h2 style="margin-bottom:6px;">新しい情報を保存</h2>
+          <div id="vaultScanStatus" class="muted" style="font-size:11.5px; margin-bottom:10px;">Wi-Fiルーター裏面・ゴミ出し表・契約書・保証書の写真から自動入力できます</div>
+          <div style="display:flex; gap:6px; margin-bottom:8px;">
+            <select id="vaultCat" class="field" style="margin:0; width:136px; flex-shrink:0;">
+              ${vaultCats.filter(c => c !== 'すべて').map(c => `<option value="${c}">${c}</option>`).join('')}
+            </select>
+            <input id="vaultTitle" class="field" placeholder="タイトル (例: 自宅Wi-Fi)" style="margin:0; flex:1; min-width:0;">
+          </div>
+          <textarea id="vaultContent" class="field" rows="3" placeholder="パスワード・ルール・連絡先・管理番号などを入力" style="resize:vertical; min-height:76px; margin-top:0; margin-bottom:8px;"></textarea>
+          <div style="display:flex; align-items:center; gap:8px; margin-bottom:10px;">
+            <label class="muted" style="font-size:11.5px; font-weight:700; white-space:nowrap;">期限・更新日(任意)</label>
+            <input type="date" id="vaultExpire" class="field" style="margin:0; flex:1;">
+          </div>
+          <button id="btnAddVault" type="button" class="dark full">☁️ 保存してふたりで共有</button>
+        </div>
+
+        <div class="card list-card">
+          <div class="list-card-header">
+            <h2>保存済みメモ</h2>
+            <span class="muted" style="font-size:11px;">${filteredVaultItems.length}件</span>
+          </div>
+          <div class="list-card-body">
+            ${filteredVaultItems.slice().reverse().map((v: any) => {
+              let expireHtml = '';
+              if (v.expireDate) {
+                const diffDays = Math.ceil((new Date(v.expireDate).getTime() - Date.now()) / 86400000);
+                const urgent = diffDays <= 30;
+                expireHtml = `<span style="font-size:10.5px; font-weight:700; padding:2px 7px; border-radius:6px; background:${urgent ? '#FCEEF1' : '#EEF6FF'}; color:${urgent ? '#C43E57' : '#3B5BDB'};">期限: ${esc(v.expireDate)}${diffDays < 0 ? ' (超過)' : (diffDays <= 30 ? ` (あと${diffDays}日)` : '')}</span>`;
+              }
+              return `
+                <div style="padding:13px 0; border-bottom:1px solid #EDE8EB;">
+                  <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:6px;">
+                    <div style="min-width:0; flex:1;">
+                      <div style="display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin-bottom:4px;">
+                        <span style="font-size:10.5px; font-weight:700; padding:2px 7px; border-radius:6px; background:#F3F0FF; color:#5B46A6;">${esc(v.category || 'その他')}</span>
+                        ${expireHtml}
+                      </div>
+                      <b style="font-size:14.5px; color:#211C1F; word-break:break-word;">${esc(v.title)}</b>
+                    </div>
+                    <div style="display:flex; gap:5px; flex-shrink:0;">
+                      <button type="button" class="copy-vault-btn ghost" data-id="${v.id}" style="padding:4px 9px; font-size:11px; border-radius:8px; background:#fff; color:#211C1F;">📋 コピー</button>
+                      <button type="button" class="del-vault-btn ghost" data-id="${v.id}" style="padding:4px 8px; font-size:11px; border-radius:8px; color:#C43E57;">削除</button>
+                    </div>
+                  </div>
+                  <div style="background:#F7F4F6; border:1px solid #EDE8EB; border-radius:10px; padding:9px 11px; font-size:12.5px; color:#211C1F; white-space:pre-wrap; word-break:break-word; line-height:1.55;">${esc(v.content)}</div>
+                </div>
+              `;
+            }).join('') || '<p class="muted" style="text-align:center; padding:24px 0;">まだ暮らし情報メモはありません</p>'}
+          </div>
+        </div>
+      </section>
+
+      <!-- サブ機能⑧：✈️ 旅行・イベント特別予算フォルダ -->
+      <section id="sec-trips" style="display: none;">
+        <div class="section-head">
+          <h2 class="section-title">✈️ 旅行・イベント費</h2>
+          <button id="btnToggleNewTrip" type="button" class="primary" style="padding:7px 14px; font-size:12px; border-radius:999px; font-weight:800; white-space:nowrap; flex-shrink:0;">＋ 新規作成</button>
+        </div>
+
+        <div id="newTripCard" class="card" style="margin-top:0; display:${trips.length === 0 ? 'block' : 'none'};">
+          <h2>新しい旅行・イベントを作成</h2>
+          <input id="tripName" class="field" placeholder="イベント名 (例: 沖縄旅行 2泊3日、誕生日デート)" style="margin-bottom:8px;">
+          <div style="display:flex; gap:6px; margin-bottom:10px;">
+            <input type="date" id="tripDate" class="field" style="margin:0; flex:1;" value="${getToday()}">
+            <input type="number" id="tripBudget" class="field" placeholder="目標予算 ¥(任意)" style="margin:0; flex:1;">
+          </div>
+          <button id="btnCreateTrip" type="button" class="dark full">プロジェクトを作成</button>
+        </div>
+
+        ${trips.length > 0 ? `
+          <div style="display:flex; flex-wrap:wrap; margin-bottom:10px;">
+            ${trips.map((t: any) => `<button type="button" class="chip-btn trip-select-chip ${t.id === activeTrip?.id ? 'selected' : ''}" data-id="${t.id}">✈️ ${esc(t.name)}</button>`).join('')}
+          </div>
+        ` : ''}
+
+        ${activeTrip ? (() => {
+          const tripItems = Array.isArray(activeTrip.items) ? activeTrip.items : [];
+          const tripTotal = tripItems.reduce((s: number, it: any) => s + (Number(it.amount) || 0), 0);
+          const tripMyPaid = tripItems.filter((it: any) => it.payer_id === uid).reduce((s: number, it: any) => s + (Number(it.amount) || 0), 0);
+          const tripPartnerPaid = tripItems.filter((it: any) => it.payer_id !== uid).reduce((s: number, it: any) => s + (Number(it.amount) || 0), 0);
+          let myNet = 0;
+          tripItems.forEach((it: any) => {
+            const amt = Number(it.amount) || 0;
+            const split = it.split || 'half';
+            let claim = 0;
+            if (split === 'half') claim = amt / 2;
+            else if (split === 'partner') claim = amt;
+            else claim = 0;
+            if (it.payer_id === uid) myNet += claim;
+            else myNet -= claim;
+          });
+          const settleAmt = Math.round(Math.abs(myNet));
+          const settleLabel = settleAmt === 0
+            ? '✨ この旅行の立替はぴったり精算済み！'
+            : (myNet > 0
+                ? `${esc(partnerName)} → ${esc(myName)} へ ${yen(settleAmt)}`
+                : `${esc(myName)} → ${esc(partnerName)} へ ${yen(settleAmt)}`);
+
+          const budget = Number(activeTrip.budget) || 0;
+          const budgetPct = budget > 0 ? Math.min(100, Math.round((tripTotal / budget) * 100)) : 0;
+          const tripCatMeta: Record<string, { icon: string; color: string }> = {
+            '宿泊': { icon: '🏨', color: '#E2556F' },
+            '交通': { icon: '🚃', color: '#4A8FE7' },
+            '食事': { icon: '🍽️', color: '#F08C4B' },
+            '観光・チケット': { icon: '🎡', color: '#845EF7' },
+            'お土産': { icon: '🎁', color: '#2EB886' },
+            'その他': { icon: '🛍️', color: '#868E96' }
+          };
+          const catTotals: Record<string, number> = {};
+          tripItems.forEach((it: any) => {
+            const c = it.category || 'その他';
+            catTotals[c] = (catTotals[c] || 0) + (Number(it.amount) || 0);
+          });
+          const sortedTripCats = Object.entries(catTotals).sort((a, b) => b[1] - a[1]);
+
+          return `
+            <div class="hero" style="margin-top:0;">
+              <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+                <div style="min-width:0;">
+                  <div class="hero-label">✈️ ${esc(activeTrip.name)}</div>
+                  <div style="font-size:11px; opacity:0.86; margin-top:2px;">${esc(activeTrip.date || '')} · ${tripItems.length}件の支出</div>
+                </div>
+                <button id="btnDeleteActiveTrip" type="button" style="background:rgba(255,255,255,0.18); border:1px solid rgba(255,255,255,0.28); color:#fff; font-size:11px; font-weight:700; padding:4px 9px; border-radius:8px; cursor:pointer; flex-shrink:0;">削除</button>
+              </div>
+              <div class="hero-amount" style="margin-top:10px;">${yen(tripTotal)}</div>
+              <div class="hero-sub">1人あたり目安：${yen(Math.round(tripTotal / 2))}${budget > 0 ? ` ／ 予算 ${yen(budget)}` : ''}</div>
+              ${budget > 0 ? `
+                <div style="margin-top:10px;">
+                  <div style="display:flex; justify-content:space-between; font-size:11px; font-weight:700; margin-bottom:4px;">
+                    <span>予算消化率 ${budgetPct}%</span>
+                    <span>${tripTotal <= budget ? `残り ${yen(budget - tripTotal)}` : `オーバー ${yen(tripTotal - budget)}`}</span>
+                  </div>
+                  <div style="height:7px; border-radius:999px; background:rgba(255,255,255,0.25); overflow:hidden;">
+                    <div style="height:100%; width:${budgetPct}%; background:${tripTotal > budget ? '#FFE066' : '#FFFFFF'}; border-radius:999px;"></div>
+                  </div>
+                </div>
+              ` : ''}
+              <div class="stat-grid" style="margin-top:14px;">
+                <div class="stat-box" style="background:rgba(255,255,255,0.15); border-color:rgba(255,255,255,0.2);">
+                  <div class="stat-label" style="color:rgba(255,255,255,0.85);">${esc(myName)} 支払計</div>
+                  <div class="stat-val" style="color:#fff;">${yen(tripMyPaid)}</div>
+                </div>
+                <div class="stat-box" style="background:rgba(255,255,255,0.15); border-color:rgba(255,255,255,0.2);">
+                  <div class="stat-label" style="color:rgba(255,255,255,0.85);">${esc(partnerName)} 支払計</div>
+                  <div class="stat-val" style="color:#fff;">${yen(tripPartnerPaid)}</div>
+                </div>
+              </div>
+              <div style="margin-top:12px; background:rgba(255,255,255,0.18); border:1px solid rgba(255,255,255,0.26); border-radius:12px; padding:9px 12px; font-size:12.5px; font-weight:800; text-align:center;">
+                💰 旅行内精算：${settleLabel}
+              </div>
+              <button id="btnCopyTripSummary" type="button" class="ghost full" style="margin-top:10px; background:#fff; color:#211C1F; border:none; font-size:12.5px; font-weight:800; padding:10px;">📋 旅行まとめをコピー（LINE用）</button>
+            </div>
+
+            ${sortedTripCats.length > 0 ? `
+              <div class="card">
+                <h2 style="margin-bottom:10px;">カテゴリ別内訳</h2>
+                ${sortedTripCats.map(([c, sum]) => {
+                  const pct = tripTotal > 0 ? Math.round((sum / tripTotal) * 100) : 0;
+                  const meta = tripCatMeta[c] || { icon: '🛍️', color: '#E2556F' };
+                  return `
+                    <div style="margin-bottom:10px;">
+                      <div style="display:flex; justify-content:space-between; font-size:12.5px; font-weight:700; margin-bottom:4px;">
+                        <span>${meta.icon} ${esc(c)}</span>
+                        <span style="font-variant-numeric:tabular-nums;">${yen(sum)} <span class="muted" style="font-size:11px;">(${pct}%)</span></span>
+                      </div>
+                      <div style="height:7px; border-radius:999px; background:#F3EEF0; overflow:hidden;">
+                        <div style="height:100%; width:${pct}%; background:${meta.color}; border-radius:999px;"></div>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            ` : ''}
+
+            <div class="card">
+              <h2>旅行の支出を追加</h2>
+              <div style="display:flex; gap:6px; margin-bottom:8px;">
+                <input id="tripExpTitle" class="field" placeholder="内容 (例: ホテル代、レンタカー)" style="margin:0; flex:1; min-width:0;">
+                <input id="tripExpAmount" type="number" class="field" placeholder="総額 ¥" style="margin:0; width:108px; flex-shrink:0;">
+              </div>
+              <div style="display:flex; gap:6px; margin-bottom:8px;">
+                <select id="tripExpCat" class="field" style="margin:0; flex:1; min-width:0;">
+                  <option value="宿泊">🏨 宿泊</option>
+                  <option value="交通">🚃 交通</option>
+                  <option value="食事">🍽️ 食事</option>
+                  <option value="観光・チケット">🎡 観光・チケット</option>
+                  <option value="お土産">🎁 お土産</option>
+                  <option value="その他">🛍️ その他</option>
+                </select>
+                <select id="tripExpPayer" class="field" style="margin:0; flex:1; min-width:0;">
+                  ${members.map((m) => `<option value="${m.user_id}" ${m.user_id === uid ? 'selected' : ''}>${esc(name(m.user_id))}が支払う</option>`).join('')}
+                </select>
+              </div>
+              <select id="tripExpSplit" class="field" style="margin-top:0; margin-bottom:10px;">
+                <option value="half">折半（50%ずつ負担）</option>
+                <option value="partner">相手の分を立て替え（相手100%）</option>
+                <option value="mine">支払った人の全額負担（請求なし）</option>
+              </select>
+              <label style="display:flex; align-items:center; gap:8px; font-size:12px; color:#665C62; font-weight:600; margin-bottom:10px; cursor:pointer;">
+                <input type="checkbox" id="tripExpSyncMain" style="width:16px; height:16px; accent-color:#E2556F;">
+                <span>メインの家計簿（精算残高）にも自動追加する</span>
+              </label>
+              <button id="btnAddTripExp" type="button" class="primary full">旅行費を追加する</button>
+            </div>
+
+            <div class="card list-card">
+              <div class="list-card-header">
+                <h2>支出一覧</h2>
+                <span class="muted" style="font-size:11px;">${tripItems.length}件</span>
+              </div>
+              <div class="list-card-body">
+                ${tripItems.slice().reverse().map((it: any) => {
+                  const meta = tripCatMeta[it.category] || { icon: '🛍️', color: '#E2556F' };
+                  const splitText = it.split === 'partner' ? '相手100%' : (it.split === 'mine' ? '全額負担' : '折半');
+                  return `
+                    <div class="expense">
+                      <div class="expense-left">
+                        <div class="cat-avatar">${meta.icon}</div>
+                        <div style="min-width:0;">
+                          <b style="font-size:14px; color:#211C1F; word-break:break-word;">${esc(it.title)}</b>
+                          <div class="muted" style="font-size:11px; margin-top:2px;">
+                            ${esc(name(it.payer_id))} · ${esc(it.category || 'その他')} · ${splitText}
+                          </div>
+                        </div>
+                      </div>
+                      <div class="expense-right">
+                        <b style="font-size:15px; font-variant-numeric:tabular-nums;">${yen(it.amount)}</b><br>
+                        <button type="button" class="del-trip-exp ghost" data-id="${it.id}" style="color:#C43E57; padding:3px 9px; font-size:11px; margin-top:4px; border-radius:7px;">削除</button>
+                      </div>
+                    </div>
+                  `;
+                }).join('') || '<p class="muted" style="text-align:center; padding:20px 0;">まだこの旅行の支出はありません</p>'}
+              </div>
+            </div>
+          `;
+        })() : ''}
+      </section>
+
       <!-- メイン④：設定タブ（iOS設定アプリ風の洗練されたグループ設計） -->
       <section id="sec-settings">
         <div class="section-head">
@@ -1915,7 +2338,7 @@ async function render(isInitial = false) {
         <button id="out" class="ghost full" style="background:#fff; color:#665C62; margin-top: 6px; padding: 13px;">ログアウト</button>
 
         <div style="text-align: center; margin-top: 24px; font-size: 11px; color: #988D93; font-weight: 600;">
-          PairPocket v1.27.0
+          PairPocket v1.28.0
         </div>
       </section>
 
@@ -3143,6 +3566,42 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
     q('#recipePhotoStatus').textContent = '✅ 写真セット済み';
   });
 
+  const bindRecipeShopButtons = () => {
+    document.querySelectorAll('.add-recipe-to-shop').forEach((btn: any) => {
+      btn.onclick = () => {
+        const rawIng = String(btn.dataset.ing || '').trim();
+        const dishName = String(btn.dataset.dish || '').trim();
+        if (!rawIng) return;
+        const parsed = rawIng
+          .split(/[、,・\/\n]+/)
+          .map(s => s.replace(/（[^）]*）|\([^)]*\)/g, '').trim())
+          .filter(Boolean);
+        if (parsed.length === 0) return;
+        const shop = getSharedList('shop');
+        let added = 0;
+        parsed.forEach((itemName, idx) => {
+          const exists = shop.some((x: any) => !x.done && x.name === itemName);
+          if (!exists) {
+            shop.push({
+              id: `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+              name: itemName,
+              cat: 'スーパー',
+              done: false,
+              addedBy: uid,
+              createdAt: Date.now()
+            });
+            added++;
+          }
+        });
+        saveSharedList('shop', shop);
+        btn.textContent = '✅ 買い物リストに追加済み';
+        btn.disabled = true;
+        showToast(added > 0 ? `🛒 ${dishName ? `「${dishName}」の材料 ` : ''}${added}点を買い物リストに追加しました！` : '🛒 すでに買い物リストに入っています');
+      };
+    });
+  };
+  bindRecipeShopButtons();
+
   q('#btnGenerateRecipe')?.addEventListener('click', async () => {
     const ing = val('#recipeIngredients').trim();
     if (!ing && !recipeImageBase64) return showToast('⚠️ 食材を入力するか写真を撮影してください', true);
@@ -3163,16 +3622,18 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
       const dishes = JSON.parse(resText);
       lastRecipeHtml = dishes.map((d: any) => `
         <div style="background:#fffafb; border:1px solid #f0dfe4; border-radius:12px; padding:12px; margin-bottom:10px;">
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; gap:8px;">
             <b style="font-size:15px; color:#e7617d;">🍽️ ${esc(d.name)}</b>
-            <span style="font-size:11px; background:#fff0f3; color:#a76777; padding:3px 8px; border-radius:8px; font-weight:bold;">⏱ ${esc(d.time)}</span>
+            <span style="font-size:11px; background:#fff0f3; color:#a76777; padding:3px 8px; border-radius:8px; font-weight:bold; white-space:nowrap;">⏱ ${esc(d.time)}</span>
           </div>
           <div style="font-size:12px; color:#59464e; margin-bottom:4px;"><b>材料:</b> ${esc(d.ingredients)}</div>
-          <div style="font-size:12px; color:#3e3438; line-height:1.5;">${esc(d.steps)}</div>
+          <div style="font-size:12px; color:#3e3438; line-height:1.5; margin-bottom:8px;">${esc(d.steps)}</div>
+          <button type="button" class="add-recipe-to-shop ghost full" data-dish="${esc(d.name)}" data-ing="${esc(d.ingredients)}" style="background:#fff; color:#C43E57; border-color:#F1D9E0; font-size:12px; padding:7px 10px; border-radius:9px;">🛒 材料を買い物リストへ追加</button>
         </div>
       `).join('');
       q('#recipeResultWrap').style.display = 'block';
       q('#recipeResultContent').innerHTML = lastRecipeHtml;
+      bindRecipeShopButtons();
       recipeImageBase64 = '';
       q('#recipePhotoStatus').textContent = '写真なしでもOK';
     } catch (err: any) {
@@ -3196,7 +3657,7 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
     const title = val('#ticketTitle').trim();
     const holder = val('#ticketHolder');
     if (!title) return showToast('⚠️ チケット名を入力してください', true);
-    const tickets = JSON.parse(localStorage.getItem(`tickets_${pair}`) || '[]');
+    const tickets = getSharedList('tickets');
     tickets.push({
       id: Date.now().toString(),
       title,
@@ -3204,7 +3665,7 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
       used: false,
       createdAt: getToday().replace(/-/g, '/')
     });
-    localStorage.setItem(`tickets_${pair}`, JSON.stringify(tickets));
+    saveSharedList('tickets', tickets);
     showToast('🎟️ チケットを発行しました！');
     render(false);
   });
@@ -3212,13 +3673,13 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
   document.querySelectorAll('.use-ticket-btn').forEach((b: any) => {
     b.onclick = () => {
       if (!confirm('このチケットを使用済みにしますか？✨')) return;
-      const tickets = JSON.parse(localStorage.getItem(`tickets_${pair}`) || '[]');
+      const tickets = getSharedList('tickets');
       const target = tickets.find((t: any) => t.id === b.dataset.id);
       if (target) {
         target.used = true;
         target.usedAt = getToday().replace(/-/g, '/');
       }
-      localStorage.setItem(`tickets_${pair}`, JSON.stringify(tickets));
+      saveSharedList('tickets', tickets);
       showToast('🎉 チケットを使いました！');
       render(false);
     };
@@ -3227,9 +3688,9 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
   document.querySelectorAll('.del-ticket-btn').forEach((b: any) => {
     b.onclick = () => {
       if (!confirm('このチケットを削除しますか？')) return;
-      let tickets = JSON.parse(localStorage.getItem(`tickets_${pair}`) || '[]');
+      let tickets = getSharedList('tickets');
       tickets = tickets.filter((t: any) => t.id !== b.dataset.id);
-      localStorage.setItem(`tickets_${pair}`, JSON.stringify(tickets));
+      saveSharedList('tickets', tickets);
       render(false);
     };
   });
@@ -3364,7 +3825,7 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
     const endTime = val('#schedEndTime');
     if (!title) { showToast('⚠️ 予定を入力してください', true); return; }
 
-    const sched = JSON.parse(localStorage.getItem(`sched_${pair}`) || '[]');
+    const sched = getSharedList('sched');
 
     if (schedMode === 'multi') {
       if (schedSelectedDates.length === 0) { showToast('⚠️ 日付を選択してください', true); return; }
@@ -3381,13 +3842,13 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
       sched.push({ id: Date.now().toString(), title, startDate, endDate, startTime, endTime, recurrence });
     }
 
-    localStorage.setItem(`sched_${pair}`, JSON.stringify(sched));
+    saveSharedList('sched', sched);
     showToast('📅 リストに登録しました！');
     render();
   });
 
   q('#exportAllSchedBtn')?.addEventListener('click', () => {
-    const scheds = JSON.parse(localStorage.getItem(`sched_${pair}`) || '[]');
+    const scheds = getSharedList('sched');
     if (scheds.length === 0) return alert('書き出す予定がありません');
 
     let ics = 'BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//PairPocket//JP\n';
@@ -3424,9 +3885,9 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
   document.querySelectorAll('.del-sched').forEach((b: any) => {
     b.onclick = () => {
       if(!confirm('この予定を削除しますか？')) return;
-      let sched = JSON.parse(localStorage.getItem(`sched_${pair}`) || '[]');
+      let sched = getSharedList('sched');
       sched = sched.filter((s: any) => s.id !== b.dataset.id);
-      localStorage.setItem(`sched_${pair}`, JSON.stringify(sched));
+      saveSharedList('sched', sched);
       render();
     };
   });
@@ -3576,11 +4037,11 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
             <button id="btnAddAllScannedUtils" type="button" class="primary full" style="margin-top:10px; padding:10px; font-size:13px;">この${items.length}件をまとめて記録する</button>
           `;
           q('#btnAddAllScannedUtils')?.addEventListener('click', () => {
-            const utils = JSON.parse(localStorage.getItem(`utils_${pair}`) || '[]');
+            const utils = getSharedList('utils');
             pendingUtilScanItems.forEach((it, idx) => {
               utils.push({ id: `${Date.now()}_${idx}`, month: it.month, type: it.type, amount: it.amount, note: it.note || '' });
             });
-            localStorage.setItem(`utils_${pair}`, JSON.stringify(utils));
+            saveSharedList('utils', utils);
             pendingUtilScanItems = [];
             showToast(`💧 ${items.length}件まとめて記録しました！`);
             render();
@@ -3601,9 +4062,9 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
   q('#addUtilBtn')?.addEventListener('click', () => {
     const month = val('#utilMonth'); const type = val('#utilType'); const amount = Number(val('#utilAmount')); const note = val('#utilNote').trim();
     if (!month || !amount) { showToast('⚠️ 月と金額を入力してください', true); return; }
-    const utils = JSON.parse(localStorage.getItem(`utils_${pair}`) || '[]');
+    const utils = getSharedList('utils');
     utils.push({ id: Date.now().toString(), month, type, amount, note });
-    localStorage.setItem(`utils_${pair}`, JSON.stringify(utils)); 
+    saveSharedList('utils', utils); 
     pendingUtilScanItems = [];
     showToast('💧 記録しました');
     q('#utilAmount').value = '';
@@ -3613,9 +4074,323 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
 
   document.querySelectorAll('.del-util').forEach((b: any) => b.onclick = () => {
     if (!confirm('この記録を削除しますか？')) return;
-    let utils = JSON.parse(localStorage.getItem(`utils_${pair}`) || '[]');
+    let utils = getSharedList('utils');
     utils = utils.filter((u: any) => u.id !== b.dataset.id);
-    localStorage.setItem(`utils_${pair}`, JSON.stringify(utils)); render();
+    saveSharedList('utils', utils); render();
+  });
+
+  // ----------------------------------------
+  // 🛒 リアルタイム共有 買い物リスト
+  // ----------------------------------------
+  const addShopItem = () => {
+    const itemName = val('#shopItemName').trim();
+    const cat = val('#shopItemCat') || 'スーパー';
+    if (!itemName) return showToast('⚠️ 買うものを入力してください', true);
+    const shop = getSharedList('shop');
+    const names = itemName.split(/[、,\n]+/).map((s: string) => s.trim()).filter(Boolean);
+    names.forEach((n: string, idx: number) => {
+      shop.push({
+        id: `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        name: n,
+        cat,
+        done: false,
+        addedBy: uid,
+        createdAt: Date.now()
+      });
+    });
+    saveSharedList('shop', shop);
+    if (q('#shopItemName')) q('#shopItemName').value = '';
+    showToast(names.length > 1 ? `🛒 ${names.length}点を追加しました！` : `🛒 「${names[0]}」を追加しました`);
+    render(false);
+  };
+
+  q('#btnAddShopItem')?.addEventListener('click', addShopItem);
+  q('#shopItemName')?.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (e.key === 'Enter') { e.preventDefault(); addShopItem(); }
+  });
+
+  document.querySelectorAll('.toggle-shop-item').forEach((b: any) => {
+    b.onclick = () => {
+      const shop = getSharedList('shop');
+      const target = shop.find((it: any) => it.id === b.dataset.id);
+      if (!target) return;
+      target.done = !target.done;
+      target.doneAt = target.done ? Date.now() : null;
+      saveSharedList('shop', shop);
+      render(false);
+    };
+  });
+
+  document.querySelectorAll('.del-shop-item').forEach((b: any) => {
+    b.onclick = () => {
+      const shop = getSharedList('shop').filter((it: any) => it.id !== b.dataset.id);
+      saveSharedList('shop', shop);
+      render(false);
+    };
+  });
+
+  q('#btnClearCheckedShop')?.addEventListener('click', () => {
+    const shop = getSharedList('shop').filter((it: any) => !it.done);
+    saveSharedList('shop', shop);
+    showToast('🧹 チェック済みを消去しました');
+    render(false);
+  });
+
+  q('#btnShopToExpense')?.addEventListener('click', () => {
+    const shop = getSharedList('shop');
+    const checked = shop.filter((it: any) => it.done);
+    if (checked.length === 0) return;
+    const summaryNames = checked.slice(0, 3).map((it: any) => it.name).join('・') + (checked.length > 3 ? ` 他${checked.length - 3}点` : '');
+    const hasDaily = checked.every((it: any) => it.cat === '日用品' || it.cat === 'ドラッグ');
+    setTab('entry');
+    if (q('#title')) q('#title').value = `🛒 ${summaryNames}`;
+    if (q('#cat')) q('#cat').value = hasDaily ? '生活' : '食費';
+    q('#amount')?.focus();
+    showToast('💰 入力画面に反映しました！金額を入れて追加してください');
+  });
+
+  // ----------------------------------------
+  // 🗂️ 暮らし情報メモ（AI写真読取対応）
+  // ----------------------------------------
+  document.querySelectorAll('.vault-filter-chip').forEach((chip: any) => {
+    chip.onclick = () => {
+      vaultFilter = chip.dataset.cat || 'すべて';
+      render(false);
+    };
+  });
+
+  q('#btnVaultScan')?.addEventListener('click', () => {
+    if (isScanningVault) return;
+    q('#vaultPhotoInput')?.click();
+  });
+
+  q('#vaultPhotoInput')?.addEventListener('change', async (e: any) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    isScanningVault = true;
+    const btn = q('#btnVaultScan');
+    const statusEl = q('#vaultScanStatus');
+    if (btn) { btn.textContent = '🤖 解析中…'; btn.disabled = true; }
+    if (statusEl) { statusEl.textContent = 'AIが写真から重要情報（SSID・パスワード・契約内容・期限など）を抽出しています…'; statusEl.style.color = '#E2556F'; }
+
+    try {
+      const base64Data = await compressImageToBase64(file, 900);
+      const prompt = `この画像はふたり暮らしで共有したい情報（Wi-Fiルーターのシール、ゴミ出しカレンダー、賃貸契約書、家電の保証書、鍵や宅配ボックス番号など）の写真です。
+重要な情報を整理し、以下のJSONオブジェクトのみ出力せよ。
+{"category":"Wi-Fi・通信|ゴミ出し|契約・賃貸|家電・保証|カギ・暗証番号|その他 のいずれか","title":"分かりやすい短いタイトル","content":"パスワード・SSID・ルール・連絡先・型番などを改行区切りで簡潔に","expireDate":"有効期限や更新日があればYYYY-MM-DD、なければ空文字"}`;
+      const resText = await callGeminiAPI([
+        { text: prompt },
+        { inlineData: { mimeType: 'image/jpeg', data: base64Data } }
+      ], true);
+      const parsed = JSON.parse(resText);
+      const validCats = ['Wi-Fi・通信', 'ゴミ出し', '契約・賃貸', '家電・保証', 'カギ・暗証番号', 'その他'];
+      if (q('#vaultCat') && validCats.includes(parsed?.category)) q('#vaultCat').value = parsed.category;
+      if (q('#vaultTitle') && parsed?.title) q('#vaultTitle').value = String(parsed.title).trim();
+      if (q('#vaultContent') && parsed?.content) q('#vaultContent').value = String(parsed.content).trim();
+      if (q('#vaultExpire') && typeof parsed?.expireDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.expireDate)) {
+        q('#vaultExpire').value = parsed.expireDate;
+      }
+      if (statusEl) {
+        statusEl.textContent = '✅ 読取完了！内容を確認して「保存してふたりで共有」を押してください';
+        statusEl.style.color = '#1F6E50';
+      }
+      showToast('📷 写真から暮らし情報を自動入力しました！');
+    } catch (err: any) {
+      if (statusEl) { statusEl.textContent = `⚠️ ${err?.message || '解析に失敗しました'}`; statusEl.style.color = '#C43E57'; }
+      alert(err?.message || '画像の解析に失敗しました');
+    } finally {
+      isScanningVault = false;
+      e.target.value = '';
+      if (btn) { btn.textContent = '📷 写真からAI入力'; btn.disabled = false; }
+    }
+  });
+
+  q('#btnAddVault')?.addEventListener('click', () => {
+    const category = val('#vaultCat') || 'その他';
+    const title = val('#vaultTitle').trim();
+    const content = val('#vaultContent').trim();
+    const expireDate = val('#vaultExpire') || '';
+    if (!title || !content) return showToast('⚠️ タイトルと内容を入力してください', true);
+    const vault = getSharedList('vault');
+    vault.push({
+      id: Date.now().toString(),
+      category,
+      title,
+      content,
+      expireDate,
+      createdBy: uid,
+      createdAt: getToday()
+    });
+    saveSharedList('vault', vault);
+    showToast('🗂️ 暮らし情報を保存・共有しました！');
+    render(false);
+  });
+
+  document.querySelectorAll('.copy-vault-btn').forEach((b: any) => {
+    b.onclick = async () => {
+      const vault = getSharedList('vault');
+      const target = vault.find((v: any) => v.id === b.dataset.id);
+      if (!target) return;
+      try {
+        await navigator.clipboard.writeText(target.content);
+        showToast(`📋 「${target.title}」をコピーしました`);
+      } catch {
+        showToast('コピーに失敗しました', true);
+      }
+    };
+  });
+
+  document.querySelectorAll('.del-vault-btn').forEach((b: any) => {
+    b.onclick = () => {
+      if (!confirm('このメモを削除しますか？')) return;
+      const vault = getSharedList('vault').filter((v: any) => v.id !== b.dataset.id);
+      saveSharedList('vault', vault);
+      render(false);
+    };
+  });
+
+  // ----------------------------------------
+  // ✈️ 旅行・イベント特別予算フォルダ
+  // ----------------------------------------
+  q('#btnToggleNewTrip')?.addEventListener('click', () => {
+    const card = q('#newTripCard');
+    if (card) card.style.display = card.style.display === 'none' ? 'block' : 'none';
+  });
+
+  q('#btnCreateTrip')?.addEventListener('click', () => {
+    const tripName = val('#tripName').trim();
+    const date = val('#tripDate') || getToday();
+    const budget = Math.max(0, Math.round(Number(val('#tripBudget')) || 0));
+    if (!tripName) return showToast('⚠️ イベント名を入力してください', true);
+    const trips = getSharedList('trips');
+    const newId = `trip_${Date.now()}`;
+    trips.unshift({
+      id: newId,
+      name: tripName,
+      date,
+      budget,
+      items: [],
+      createdAt: Date.now()
+    });
+    activeTripId = newId;
+    saveSharedList('trips', trips);
+    showToast(`✈️ 「${tripName}」を作成しました！`);
+    render(false);
+  });
+
+  document.querySelectorAll('.trip-select-chip').forEach((chip: any) => {
+    chip.onclick = () => {
+      activeTripId = chip.dataset.id || '';
+      render(false);
+    };
+  });
+
+  q('#btnDeleteActiveTrip')?.addEventListener('click', () => {
+    const trips = getSharedList('trips');
+    const target = trips.find((t: any) => t.id === activeTripId);
+    if (!target) return;
+    if (!confirm(`「${target.name}」と中の支出データをすべて削除しますか？`)) return;
+    const next = trips.filter((t: any) => t.id !== activeTripId);
+    activeTripId = next[0]?.id || '';
+    saveSharedList('trips', next);
+    showToast('🗑️ プロジェクトを削除しました');
+    render(false);
+  });
+
+  q('#btnAddTripExp')?.addEventListener('click', async () => {
+    const trips = getSharedList('trips');
+    const trip = trips.find((t: any) => t.id === activeTripId);
+    if (!trip) return;
+    const title = val('#tripExpTitle').trim();
+    const amount = Math.round(Number(val('#tripExpAmount')) || 0);
+    const category = val('#tripExpCat') || 'その他';
+    const payer_id = val('#tripExpPayer') || uid;
+    const split = val('#tripExpSplit') || 'half';
+    const syncMain = Boolean(q('#tripExpSyncMain')?.checked);
+
+    if (!title || amount <= 0) return showToast('⚠️ 内容と金額を入力してください', true);
+
+    if (!Array.isArray(trip.items)) trip.items = [];
+    trip.items.push({
+      id: `te_${Date.now()}`,
+      title,
+      amount,
+      category,
+      payer_id,
+      split,
+      date: getToday()
+    });
+    saveSharedList('trips', trips);
+
+    if (syncMain) {
+      const claimAmt = split === 'half' ? Math.round(amount / 2) : (split === 'partner' ? amount : 0);
+      if (claimAmt > 0) {
+        const mainTitle = `✈️ ${trip.name}: ${title}`;
+        await supabase.rpc('add_shared_expense', {
+          input_pair_id: pair,
+          input_title: mainTitle,
+          input_amount: claimAmt,
+          input_payer_id: payer_id,
+          input_category: '旅行',
+          input_expense_date: getToday(),
+          input_memo: JSON.stringify({
+            type: 'smart',
+            rawText: `${trip.name} / ${title} (総額${yen(amount)})`,
+            totalAmount: amount,
+            splitText: split === 'half' ? '折半(50%)' : '相手全額(100%)',
+            note: `旅行フォルダ「${trip.name}」から連携`
+          })
+        });
+        await load();
+      }
+    }
+
+    showToast(syncMain ? '✈️ 旅行費＆メイン家計簿に追加しました！' : '✈️ 旅行費を追加しました！');
+    render(false);
+  });
+
+  document.querySelectorAll('.del-trip-exp').forEach((b: any) => {
+    b.onclick = () => {
+      if (!confirm('この旅行費を削除しますか？')) return;
+      const trips = getSharedList('trips');
+      const trip = trips.find((t: any) => t.id === activeTripId);
+      if (!trip || !Array.isArray(trip.items)) return;
+      trip.items = trip.items.filter((it: any) => it.id !== b.dataset.id);
+      saveSharedList('trips', trips);
+      render(false);
+    };
+  });
+
+  q('#btnCopyTripSummary')?.addEventListener('click', async () => {
+    const trips = getSharedList('trips');
+    const trip = trips.find((t: any) => t.id === activeTripId);
+    if (!trip) return;
+    const items = Array.isArray(trip.items) ? trip.items : [];
+    const total = items.reduce((s: number, it: any) => s + (Number(it.amount) || 0), 0);
+    let myNet = 0;
+    items.forEach((it: any) => {
+      const amt = Number(it.amount) || 0;
+      const claim = it.split === 'partner' ? amt : (it.split === 'mine' ? 0 : amt / 2);
+      if (it.payer_id === uid) myNet += claim;
+      else myNet -= claim;
+    });
+    const settleAmt = Math.round(Math.abs(myNet));
+    const settleLine = settleAmt === 0
+      ? '精算：ぴったり完了✨'
+      : (myNet > 0 ? `精算：${partnerName} → ${myName} へ ${yen(settleAmt)}` : `精算：${myName} → ${partnerName} へ ${yen(settleAmt)}`);
+    const lines = [
+      `✈️ 【${trip.name}】まとめ (${trip.date || ''})`,
+      `合計：${yen(total)}（1人あたり ${yen(Math.round(total / 2))}）`,
+      settleLine,
+      '',
+      ...items.map((it: any) => `・${it.title} (${it.category}) ${yen(it.amount)} [${nameFn(it.payer_id)}]`)
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(lines);
+      showToast('📋 旅行まとめをコピーしました！LINEに貼れます');
+    } catch {
+      showToast('コピーに失敗しました', true);
+    }
   });
 
   q('#settleFullBtn')?.addEventListener('click', () => { q('#settleAmount').value = state.amount; });
@@ -3623,9 +4398,9 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
   q('#addSubBtn')?.addEventListener('click', async () => {
     const title = val('#subTitle').trim(); const amount = Number(val('#subAmount')); const date = val('#subDate'); const payer = val('#subPayer');
     if (!title || !amount || !date) { showToast('⚠️ 名前、金額、日付を入力してください', true); return; }
-    const subs = JSON.parse(localStorage.getItem(`subs_${pair}`) || '[]');
+    const subs = getSharedList('subs');
     subs.push({ id: Date.now().toString(), title, amount, date, payer_id: payer });
-    localStorage.setItem(`subs_${pair}`, JSON.stringify(subs)); 
+    saveSharedList('subs', subs); 
     showToast('🔄 サブスクを登録しました');
     await processAutoSubs();
     render();
@@ -3633,13 +4408,13 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
 
   document.querySelectorAll('.del-sub').forEach((b: any) => b.onclick = () => {
     if (!confirm('このサブスク設定を削除しますか？')) return;
-    let subs = JSON.parse(localStorage.getItem(`subs_${pair}`) || '[]');
+    let subs = getSharedList('subs');
     subs = subs.filter((s: any) => s.id !== b.dataset.id);
-    localStorage.setItem(`subs_${pair}`, JSON.stringify(subs)); render();
+    saveSharedList('subs', subs); render();
   });
 
   document.querySelectorAll('.sub-fill-btn').forEach((b: any) => b.onclick = () => {
-    const subs = JSON.parse(localStorage.getItem(`subs_${pair}`) || '[]');
+    const subs = getSharedList('subs');
     const sub = subs.find((s: any) => s.id === b.dataset.id);
     if (sub) {
       q('#title').value = sub.title; q('#amount').value = sub.amount; q('#payer').value = sub.payer_id;
@@ -3664,7 +4439,7 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
 
   q('#resetUtilsBtn')?.addEventListener('click', () => {
     if (!confirm('【警告】\n水道代・光熱費の記録をすべて削除します。\nよろしいですか？')) return;
-    localStorage.removeItem(`utils_${pair}`); alert('水道代・光熱費の記録をすべて削除しました'); render();
+    saveSharedList('utils', []); alert('水道代・光熱費の記録をすべて削除しました'); render();
   });
 
   // ----------------------------------------
@@ -3806,9 +4581,9 @@ function wire(state: any, myName: string, partnerName: string, partnerUid: strin
   // サブスク処理済フラグのリセット＆再実行
   q('#btnResetSubFlags')?.addEventListener('click', async () => {
     if (!confirm('登録されているサブスクの「今月の自動追加済みフラグ」をリセットし、今すぐ自動追加チェックを再実行しますか？')) return;
-    const subs = JSON.parse(localStorage.getItem(`subs_${pair}`) || '[]');
+    const subs = getSharedList('subs');
     subs.forEach((s: any) => { delete s.lastProcessedMonth; });
-    localStorage.setItem(`subs_${pair}`, JSON.stringify(subs));
+    saveSharedList('subs', subs);
     showToast('🔄 フラグをリセットしました。自動追加を実行します...');
     await processAutoSubs();
     render(false);
