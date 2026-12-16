@@ -886,9 +886,43 @@ function scheduleLivePolling() {
   }, intervalMs);
 }
 
+// 通信・セッション状態の事前検証（オフライン・有効期限切れを正確に検知）
+let isSavingExpense = false;
+async function ensureActiveSession(): Promise<{ ok: boolean; expired?: boolean; offline?: boolean; error?: string; userId?: string }> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: false, offline: true, error: 'オフラインのためサーバーに接続できません' };
+  }
+  try {
+    const { data: { session }, error } = await supabase.auth.getSession();
+    if (error) return { ok: false, error: error.message };
+    if (!session) {
+      const refreshed = await supabase.auth.refreshSession();
+      if (refreshed.error || !refreshed.data?.session) {
+        return { ok: false, expired: true, error: 'ログインの有効期限が切れました。再ログインしてください' };
+      }
+      return { ok: true, userId: refreshed.data.session.user.id };
+    }
+    const expMs = (session.expires_at || 0) * 1000;
+    if (expMs > 0 && expMs < Date.now() + 60_000) {
+      const refreshed = await supabase.auth.refreshSession();
+      if (refreshed.error || !refreshed.data?.session) {
+        return { ok: false, expired: true, error: 'ログインの有効期限が切れました。再ログインしてください' };
+      }
+      return { ok: true, userId: refreshed.data.session.user.id };
+    }
+    return { ok: true, userId: session.user.id };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'サーバーに接続できませんでした' };
+  }
+}
+
 // 手動更新ボタン処理
 async function manualSync() {
-  if (!pair || isManualSyncing) return;
+  if (isManualSyncing) return;
+  if (!pair) {
+    await boot();
+    return;
+  }
   isManualSyncing = true;
   const btns = document.querySelectorAll('.manual-sync-btn');
   btns.forEach((b: any) => {
@@ -897,13 +931,22 @@ async function manualSync() {
   });
 
   try {
-    await load();
+    const res = await load();
+    if (!res.ok) {
+      if (res.expired) {
+        showToast('⚠️ ログインの有効期限が切れました。再ログインしてください', true);
+        authView('ログインの有効期限が切れました。もう一度ログインしてください。');
+      } else {
+        showToast(`⚠️ 更新できませんでした（${res.error || '通信エラー'}）`, true);
+      }
+      return;
+    }
     await processAutoSubs();
-    pollLiveState(true);
+    await pollLiveState(true);
     render(false);
-    showToast('最新データに更新しました');
-  } catch {
-    showToast('更新に失敗しました。通信環境を確認してください', true);
+    showToast('✅ 最新データに更新しました');
+  } catch (err: any) {
+    showToast(`⚠️ 更新に失敗しました（${err?.message || '通信エラー'}）`, true);
   } finally {
     isManualSyncing = false;
     document.querySelectorAll('.manual-sync-btn').forEach((b: any) => {
@@ -919,12 +962,14 @@ let isBooting = false;
 
 // バックグラウンド同期機能（追加・編集・削除・名前変更を自動検知）
 async function backgroundSync(forceCheck = false) {
-  if (!pair || (!forceCheck && document.visibilityState !== 'visible') || isManualSyncing) return;
+  if (!pair || !hasBooted || (!forceCheck && document.visibilityState !== 'visible') || isManualSyncing || isSavingExpense) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   
   await processAutoSubs();
 
   const oldSig = getDataSignature();
-  await load();
+  const res = await load();
+  if (!res.ok) return;
   const newSig = getDataSignature();
   
   const activeTags = ['INPUT', 'TEXTAREA', 'SELECT'];
@@ -949,6 +994,10 @@ setInterval(() => backgroundSync(false), 5000);
 document.addEventListener('visibilitychange', async () => {
   if (!pair) return;
   if (document.visibilityState === 'visible') {
+    if (!hasBooted) {
+      await boot();
+      return;
+    }
     pollLiveState(true);
     scheduleLivePolling();
     await backgroundSync(true);
@@ -980,24 +1029,49 @@ async function boot() {
   if (isBooting) return;
   isBooting = true;
   try {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) {
-      hasBooted = false;
-      return authView();
+    const sess = await ensureActiveSession();
+    if (!sess.ok) {
+      if (sess.expired) {
+        hasBooted = false;
+        return authView();
+      }
+      if (pair && uid) {
+        showToast(`⚠️ ${sess.error || 'サーバーに接続できません'}`, true);
+        return;
+      }
+      return fail(sess.error || 'サーバーに接続できませんでした。通信環境を確認して再読み込みしてください。');
     }
-    uid = session.user.id;
+    uid = sess.userId!;
 
     const { data, error } = await supabase.from('pair_members').select('pair_id').eq('user_id', uid).maybeSingle();
-    if (error) return fail(error.message);
+    if (error) {
+      if (pair && uid) {
+        showToast(`⚠️ 接続エラー: ${error.message}`, true);
+        return;
+      }
+      return fail(error.message);
+    }
     if (!data) return pairView();
     
     pair = data.pair_id;
     hasBooted = true;
-    await load();
+    const loadRes = await load();
+    if (!loadRes.ok) {
+      if (loadRes.expired) return authView('ログインの有効期限が切れました。もう一度ログインしてください。');
+      showToast(`⚠️ 最新データの取得に失敗しました（${loadRes.error || '通信エラー'}）`, true);
+      return;
+    }
     await processAutoSubs();
     render(false);
     await pollLiveState(true);
     scheduleLivePolling();
+  } catch (err: any) {
+    const msg = err?.message || '通信エラーが発生しました';
+    if (pair && uid) {
+      showToast(`⚠️ ${msg}`, true);
+    } else {
+      fail(msg);
+    }
   } finally {
     isBooting = false;
   }
@@ -1072,18 +1146,24 @@ function pairView(msg = '') {
   };
 }
 
-async function load() {
-  const [m, e, b, s] = await Promise.all([
-    supabase.from('pair_members').select('user_id,role,profiles(display_name)').eq('pair_id', pair),
-    supabase.from('expenses').select('*').eq('pair_id', pair), 
-    supabase.from('pair_balances').select('*').eq('pair_id', pair),
-    supabase.from('settlements').select('*').eq('pair_id', pair)
-  ]);
-  const er = m.error || e.error || b.error || s.error;
-  if (er) return fail(er.message);
-  members = m.data || []; expenses = e.data || []; balances = b.data || []; settlements = s.data || [];
-
-  localStorage.setItem('pp_cache', JSON.stringify({ uid, pair, members, expenses, balances, settlements }));
+async function load(): Promise<{ ok: boolean; expired?: boolean; error?: string }> {
+  const sess = await ensureActiveSession();
+  if (!sess.ok) return { ok: false, expired: sess.expired, error: sess.error };
+  try {
+    const [m, e, b, s] = await Promise.all([
+      supabase.from('pair_members').select('user_id,role,profiles(display_name)').eq('pair_id', pair),
+      supabase.from('expenses').select('*').eq('pair_id', pair), 
+      supabase.from('pair_balances').select('*').eq('pair_id', pair),
+      supabase.from('settlements').select('*').eq('pair_id', pair)
+    ]);
+    const er = m.error || e.error || b.error || s.error;
+    if (er) return { ok: false, error: er.message };
+    members = m.data || []; expenses = e.data || []; balances = b.data || []; settlements = s.data || [];
+    localStorage.setItem('pp_cache', JSON.stringify({ uid, pair, members, expenses, balances, settlements }));
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || '通信エラーが発生しました' };
+  }
 }
 
 function setTab(tab: string) {
@@ -1456,6 +1536,8 @@ async function render(isInitial = false) {
   const activeTickets = tickets.filter((t: any) => !t.used);
   const usedTickets = tickets.filter((t: any) => t.used);
 
+  const isPreviewHost = typeof window !== 'undefined' && /^pairpocket-[a-z0-9]+-daichi13\.vercel\.app$/i.test(window.location.hostname);
+
   app.innerHTML = `
     <style>
       .sched-mode-btn { flex: 1; padding: 9px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1px solid transparent; cursor: pointer; transition: all 0.18s ease; white-space: nowrap; }
@@ -1471,6 +1553,15 @@ async function render(isInitial = false) {
       .manual-sync-btn.syncing .sync-icon { display: inline-flex; animation: pp-spin 0.7s linear infinite; }
     </style>
     <main class="app">
+      ${isPreviewHost ? `
+        <div style="background:#FFF4EB; border:1px solid #F8DFCA; color:#9C4212; border-radius:14px; padding:10px 12px; margin-bottom:10px; font-size:11.5px; line-height:1.5;">
+          <b>⚠️ 一時URLで開いています</b><br>
+          このまま使うとVercelのログイン画面が繰り返し出ます。本番URLを開き直してホーム画面に追加してください。
+          <div style="margin-top:6px;">
+            <a href="https://pairpocket-delta.vercel.app" style="display:inline-block; background:#E2556F; color:#fff; text-decoration:none; font-weight:800; padding:5px 11px; border-radius:8px; font-size:11.5px;">本番URLを開く →</a>
+          </div>
+        </div>
+      ` : ''}
       <!-- 公式アプリ風ミニマル・ガラスヘッダー -->
       <header class="top">
         <div class="brand-wrap">
@@ -2512,7 +2603,7 @@ async function render(isInitial = false) {
         <button id="out" class="ghost full" style="background:#fff; color:#665C62; margin-top: 6px; padding: 13px;">ログアウト</button>
 
         <div style="text-align: center; margin-top: 24px; font-size: 11px; color: #988D93; font-weight: 600;">
-          PairPocket v1.29.0
+          PairPocket v1.29.1
         </div>
       </section>
 
@@ -4968,7 +5059,7 @@ JSON以外出力禁止。`
     q('#editModal').style.display = 'none';
   });
 
-  q('#saveEditBtn')?.addEventListener('click', () => {
+  q('#saveEditBtn')?.addEventListener('click', async () => {
     const id = val('#editId');
     const amount = Number(val('#editAmount'));
     const title = val('#editTitle').trim();
@@ -4978,25 +5069,31 @@ JSON以外出力禁止。`
 
     if (!title || !amount || amount <= 0) return showToast('⚠️ 正しい金額と内容を入力してください', true);
 
-    const target = expenses.find(x => x.id === id);
-    if (target) {
-      target.amount = amount;
-      target.title = title;
-      target.category = cat;
-      target.expense_date = date;
-      target.payer_id = payer;
-      target.updated_at = new Date().toISOString();
+    const btn = q('#saveEditBtn');
+    const sess = await ensureActiveSession();
+    if (!sess.ok) {
+      showToast(`⚠️ ${sess.error || '保存できませんでした'}`, true);
+      if (sess.expired) authView('ログインの有効期限が切れました。もう一度ログインしてください。');
+      return;
     }
-    
-    q('#editModal').style.display = 'none';
-    render();
-    showToast('✏️ 編集を保存しました！');
 
-    supabase.from('expenses').update({
-      amount: amount, title: title, category: cat, expense_date: date, payer_id: payer, updated_at: new Date().toISOString()
-    }).eq('id', id).then(({error}) => {
-      if (error) showToast('⚠️ サーバーへの保存に失敗しました', true);
-    });
+    if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+    try {
+      const updatedAt = new Date().toISOString();
+      const { error } = await supabase.from('expenses').update({
+        amount, title, category: cat, expense_date: date, payer_id: payer, updated_at: updatedAt
+      }).eq('id', id);
+      if (error) throw error;
+
+      q('#editModal').style.display = 'none';
+      await load();
+      render(false);
+      showToast('✏️ 編集を保存しました！');
+    } catch (err: any) {
+      showToast(`⚠️ 保存に失敗しました（${err?.message || '通信エラー'}）`, true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '保存する'; }
+    }
   });
   
   q('#out')?.addEventListener('click', logout);
@@ -5013,128 +5110,180 @@ JSON以外出力禁止。`
     state.amount = inputAmt; settle(state);
   });
   
-  document.querySelectorAll('.del').forEach((b: any) => b.onclick = () => {
+  document.querySelectorAll('.del').forEach((b: any) => b.onclick = async () => {
     const id = b.dataset.id; const e = expenses.find(x => x.id === id);
-    if(e) {
-      const origTitle = e.title;
-      e.title = '[削除済] ' + uid + '::' + (e.title || '支出');
-      render();
+    if (!e) return;
+    const sess = await ensureActiveSession();
+    if (!sess.ok) {
+      showToast(`⚠️ ${sess.error || '削除できませんでした'}`, true);
+      if (sess.expired) authView('ログインの有効期限が切れました。もう一度ログインしてください。');
+      return;
+    }
+    const delTitle = '[削除済] ' + uid + '::' + (e.title || '支出');
+    b.disabled = true;
+    try {
+      const { error } = await supabase.from('expenses').update({ title: delTitle }).eq('id', id);
+      if (error) throw error;
+      e.title = delTitle;
+      await load();
+      render(false);
       showToast('🗑 削除しました');
-
-      supabase.from('expenses').update({ title: e.title }).eq('id', id).then(({error}) => {
-         if (error) { e.title = origTitle; render(); showToast('⚠️ 削除に失敗しました', true); }
-      });
+    } catch (err: any) {
+      b.disabled = false;
+      showToast(`⚠️ 削除に失敗しました（${err?.message || '通信エラー'}）`, true);
     }
   });
 
-  document.querySelectorAll('.restore').forEach((b: any) => b.onclick = () => {
+  document.querySelectorAll('.restore').forEach((b: any) => b.onclick = async () => {
     if (!confirm('この履歴を元に戻しますか？')) return;
     const id = b.dataset.id; const e = expenses.find(x => x.id === id);
-    if(e) {
-      const originalTitle = e.title.replace('[削除済] ', '').split('::').slice(1).join('::');
+    if (!e) return;
+    const sess = await ensureActiveSession();
+    if (!sess.ok) {
+      showToast(`⚠️ ${sess.error || '復元できませんでした'}`, true);
+      if (sess.expired) authView('ログインの有効期限が切れました。もう一度ログインしてください。');
+      return;
+    }
+    const originalTitle = e.title.replace('[削除済] ', '').split('::').slice(1).join('::');
+    b.disabled = true;
+    try {
+      const { error } = await supabase.from('expenses').update({ title: originalTitle }).eq('id', id);
+      if (error) throw error;
       e.title = originalTitle;
-      render();
+      await load();
+      render(false);
       showToast('↩️ 復元しました');
-
-      supabase.from('expenses').update({ title: originalTitle }).eq('id', id).then(({error}) => {
-         if (error) { e.title = '[削除済] ' + uid + '::' + originalTitle; render(); showToast('⚠️ 復元に失敗しました', true); }
-      });
+    } catch (err: any) {
+      b.disabled = false;
+      showToast(`⚠️ 復元に失敗しました（${err?.message || '通信エラー'}）`, true);
     }
   });
 
-  document.querySelectorAll('.undo-settle').forEach((b: any) => b.onclick = () => {
+  document.querySelectorAll('.undo-settle').forEach((b: any) => b.onclick = async () => {
     if (!confirm('この精算を取り消しますか？')) return;
     const id = b.dataset.id;
-    settlements = settlements.filter(x => x.id !== id);
-    render();
-    showToast('↩️ 精算を取り消しました');
-
-    supabase.from('settlements').delete().eq('id', id).then(({error}) => {
-      if (error) { load().then(() => render()); showToast('⚠️ 取り消しに失敗しました', true); }
-    });
-  });
-}
-
-function settle(x: any) {
-  if (!confirm(`${yen(x.amount)}を精算済みにしますか？`)) return;
-  
-  const tempId = 'temp-set-' + Date.now();
-  settlements.unshift({
-    id: tempId,
-    pair_id: pair,
-    from_user_id: x.sender,
-    to_user_id: x.receiver,
-    amount: Math.round(x.amount),
-    created_by: uid,
-    settled_at: new Date().toISOString()
-  });
-  render();
-  showToast('🎉 精算完了！');
-
-  supabase.from('settlements').insert({
-    pair_id: pair, from_user_id: x.sender, to_user_id: x.receiver, amount: Math.round(x.amount), created_by: uid, memo: 'アプリから精算'
-  }).then(({error}) => {
-    if (error) {
-      settlements = settlements.filter(s => s.id !== tempId);
-      render();
-      showToast('⚠️ 通信エラーが発生しました', true);
-    } else {
-      load().then(() => render(false));
+    const sess = await ensureActiveSession();
+    if (!sess.ok) {
+      showToast(`⚠️ ${sess.error || '取り消しできませんでした'}`, true);
+      if (sess.expired) authView('ログインの有効期限が切れました。もう一度ログインしてください。');
+      return;
+    }
+    b.disabled = true;
+    try {
+      const { error } = await supabase.from('settlements').delete().eq('id', id);
+      if (error) throw error;
+      await load();
+      render(false);
+      showToast('↩️ 精算を取り消しました');
+    } catch (err: any) {
+      b.disabled = false;
+      showToast(`⚠️ 取り消しに失敗しました（${err?.message || '通信エラー'}）`, true);
     }
   });
 }
 
-function save(quickCat?: string) {
+async function settle(x: any) {
+  if (!confirm(`${yen(x.amount)}を精算済みにしますか？`)) return;
+  const sess = await ensureActiveSession();
+  if (!sess.ok) {
+    showToast(`⚠️ ${sess.error || '精算できませんでした'}`, true);
+    if (sess.expired) authView('ログインの有効期限が切れました。もう一度ログインしてください。');
+    return;
+  }
+
+  const btn = q('#settleBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '精算を記録中…'; }
+  try {
+    const { error } = await supabase.from('settlements').insert({
+      pair_id: pair, from_user_id: x.sender, to_user_id: x.receiver, amount: Math.round(x.amount), created_by: uid, memo: 'アプリから精算'
+    });
+    if (error) throw error;
+    await load();
+    render(false);
+    showToast('🎉 精算完了！');
+  } catch (err: any) {
+    showToast(`⚠️ 精算の記録に失敗しました（${err?.message || '通信エラー'}）`, true);
+  } finally {
+    const b = q('#settleBtn');
+    if (b) { b.disabled = false; b.textContent = 'この金額で精算を記録する'; }
+  }
+}
+
+async function save(quickCat?: string) {
+  if (isSavingExpense) return;
   const amount = calc();
   if (!Number.isFinite(amount) || amount <= 0) return showToast('⚠️ 金額または計算式を確認してください', true);
-  
+
+  const sess = await ensureActiveSession();
+  if (!sess.ok) {
+    showToast(`⚠️ 追加できませんでした（${sess.error || '通信エラー'}）`, true);
+    if (sess.expired) authView('ログインの有効期限が切れました。もう一度ログインしてください。');
+    return;
+  }
+
   const chosenCat = (typeof quickCat === 'string' && quickCat) ? quickCat : (val('#cat') || 'その他');
   const title = val('#title').trim() || ((typeof quickCat === 'string' && quickCat) ? quickCat : (val('#cat') || '支出'));
-  const payerId = val('#payer');
+  const payerId = val('#payer') || uid;
   const cat = chosenCat;
   const date = getToday();
   const memoPayload = pendingReceiptItems.length > 0
     ? JSON.stringify({ type: 'receipt', items: pendingReceiptItems })
     : (pendingVoiceDetail ? JSON.stringify(pendingVoiceDetail) : null);
 
-  const tempId = 'temp-' + Date.now();
-  expenses.unshift({
-    id: tempId,
-    pair_id: pair,
-    title: title,
-    amount: amount,
-    payer_id: payerId,
-    category: cat,
-    expense_date: date,
-    memo: memoPayload,
-    created_at: new Date().toISOString()
-  });
+  isSavingExpense = true;
+  const saveBtn = q('#saveTop');
+  const quickBtns = Array.from(document.querySelectorAll('.quick-cat-save')) as HTMLButtonElement[];
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '保存中…'; }
+  quickBtns.forEach(b => { b.disabled = true; b.style.opacity = '0.6'; });
 
-  pendingReceiptItems = [];
-  pendingReceiptCategory = '';
-  pendingReceiptTitle = '';
-  pendingVoiceDetail = null;
-  q('#amount').value = ''; 
-  q('#title').value = ''; 
-  if (q('#cat')) q('#cat').value = '';
-  showCalc(); 
-  render(); 
-  showToast(`✅ 「${title} (${yen(amount)})」を追加しました！`);
+  try {
+    const { error } = await supabase.rpc('add_shared_expense', {
+      input_pair_id: pair,
+      input_title: title,
+      input_amount: amount,
+      input_payer_id: payerId,
+      input_category: cat,
+      input_expense_date: date,
+      input_memo: memoPayload
+    });
+    if (error) throw error;
 
-  supabase.rpc('add_shared_expense', {
-    input_pair_id: pair, input_title: title, input_amount: amount, input_payer_id: payerId, input_category: cat, input_expense_date: date, input_memo: memoPayload
-  }).then(({error}) => {
-    if (error) {
-      expenses = expenses.filter(x => x.id !== tempId);
-      render();
-      showToast('⚠️ 通信エラーで追加できませんでした', true);
-    } else {
-      load().then(() => {
-        const activeTags = ['INPUT', 'TEXTAREA', 'SELECT'];
-        if (!activeTags.includes(document.activeElement?.tagName || '')) render(false);
+    pendingReceiptItems = [];
+    pendingReceiptCategory = '';
+    pendingReceiptTitle = '';
+    pendingVoiceDetail = null;
+    if (q('#amount')) q('#amount').value = '';
+    if (q('#title')) q('#title').value = '';
+    if (q('#cat')) q('#cat').value = '';
+    showCalc();
+
+    const loadRes = await load();
+    if (!loadRes.ok) {
+      expenses.unshift({
+        id: 'saved-' + Date.now(),
+        pair_id: pair,
+        title,
+        amount,
+        payer_id: payerId,
+        category: cat,
+        expense_date: date,
+        memo: memoPayload,
+        created_at: new Date().toISOString()
       });
     }
-  });
+    render(false);
+    showToast(`✅ 「${title} (${yen(amount)})」を追加しました！`);
+  } catch (err: any) {
+    showToast(`⚠️ 追加できませんでした（${err?.message || '通信エラー・未接続'}）`, true);
+  } finally {
+    isSavingExpense = false;
+    const sb = q('#saveTop');
+    if (sb) { sb.disabled = false; sb.textContent = '＋ 追加する'; }
+    document.querySelectorAll('.quick-cat-save').forEach((b: any) => {
+      b.disabled = false;
+      b.style.opacity = '1';
+    });
+  }
 }
 
 async function logout() {
@@ -5151,7 +5300,19 @@ async function logout() {
 }
 function q(s: string) { return document.querySelector(s) as any; }
 function val(s: string) { return q(s)?.value || ''; }
-function fail(s: string) { app.innerHTML = `<main class="app"><div class="notice">${esc(s)}</div></main>`; }
+function fail(s: string) {
+  app.innerHTML = `
+    <main class="app" style="padding-top:48px !important;">
+      <div class="card" style="text-align:center; padding:24px;">
+        <div style="font-size:32px; margin-bottom:8px;">⚠️</div>
+        <h2 style="margin-bottom:8px;">接続できませんでした</h2>
+        <div class="muted" style="font-size:12.5px; margin-bottom:16px; word-break:break-word;">${esc(s)}</div>
+        <button id="retryBootBtn" class="primary full">🔄 再読み込みする</button>
+      </div>
+    </main>
+  `;
+  q('#retryBootBtn')?.addEventListener('click', () => boot());
+}
 
 supabase.auth.onAuthStateChange((event, session) => {
   if (event === 'INITIAL_SESSION' || event === 'SIGNED_IN') {
