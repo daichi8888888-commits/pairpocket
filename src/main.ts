@@ -1324,14 +1324,57 @@ async function render(isInitial = false) {
     if (!isNaN(tA) && !isNaN(tB)) return tB - tA; return 0; 
   });
 
+  const fmtSettleDate = (raw: string, includeYear = true) => {
+    if (!raw) return '';
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) return raw;
+    const wdays = ['日', '月', '火', '水', '木', '金', '土'];
+    const y = d.getFullYear();
+    const mo = d.getMonth() + 1;
+    const da = d.getDate();
+    const wd = wdays[d.getDay()];
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return includeYear ? `${y}/${mo}/${da}(${wd}) ${hh}:${mm}` : `${mo}/${da}(${wd}) ${hh}:${mm}`;
+  };
+
+  const fmtRelativeDays = (raw: string) => {
+    if (!raw) return '';
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) return '';
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diffDays = Math.round((startOfToday - startOfTarget) / 86400000);
+    if (diffDays <= 0) return '今日';
+    if (diffDays === 1) return '昨日';
+    return `${diffDays}日前`;
+  };
+
+  const sortedAllSettlements = settlements
+    .slice()
+    .sort((a, b) => new Date(b.settled_at).getTime() - new Date(a.settled_at).getTime());
+  const latestSettlement = sortedAllSettlements[0] || null;
+  const sortedFilteredSettlements = filteredSettlements
+    .slice()
+    .sort((a, b) => new Date(b.settled_at).getTime() - new Date(a.settled_at).getTime());
+  const expensesSinceLastSettle = latestSettlement
+    ? expenses.filter(e => {
+        if (typeof e.title === 'string' && e.title.startsWith('[削除済]')) return false;
+        const t = new Date(e.created_at || (e.expense_date + 'T00:00:00Z')).getTime();
+        return !isNaN(t) && t > new Date(latestSettlement.settled_at).getTime();
+      }).length
+    : expenses.filter(e => !(typeof e.title === 'string' && e.title.startsWith('[削除済]'))).length;
+
   let timelineHtml = '';
   timeline.forEach(item => {
     if (item.type === 'settlement') {
       const s = item.data;
-      const tStr = fmtTime(item.raw);
-      timelineHtml += `<div style="border-top: 1.5px dashed #E55B73; margin: 26px 0 18px; position: relative;">
-        <span style="position: absolute; top: -11px; left: 50%; transform: translateX(-50%); background: #FCEEF1; padding: 2px 12px; color: #C9465E; font-size: 11px; font-weight: 700; white-space: nowrap; border-radius: 999px; border: 1px solid #F3DCE2;">
-          ✓ 精算完了 ${yen(s.amount)} · ${tStr}
+      const tStr = fmtSettleDate(item.raw, false);
+      const rel = fmtRelativeDays(item.raw);
+      timelineHtml += `<div style="border-top: 1.5px dashed #E55B73; margin: 28px 0 20px; position: relative;">
+        <span style="position: absolute; top: -12px; left: 50%; transform: translateX(-50%); background: #FCEEF1; padding: 3px 12px; color: #C9465E; font-size: 11px; font-weight: 800; white-space: nowrap; border-radius: 999px; border: 1px solid #F3DCE2; max-width: 96%; overflow: hidden; text-overflow: ellipsis;">
+          ✓ 精算 ${yen(s.amount)} · ${tStr}${rel ? ` (${rel})` : ''}
         </span>
       </div>`;
     } else {
@@ -1779,6 +1822,57 @@ async function render(isInitial = false) {
             <div class="stat-value">${yen(partnerPaidTotal)}</div>
           </div>
         </div>
+
+        <!-- 前回の精算・最近の精算履歴（すぐ確認できるカード） -->
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+            <h2 style="margin:0;">📅 前回の精算</h2>
+            ${latestSettlement ? `<span style="font-size:11px; font-weight:800; padding:3px 10px; border-radius:999px; background:#EBF7F2; color:#1F6E50; border:1px solid #D2EFE3; white-space:nowrap;">${fmtRelativeDays(latestSettlement.settled_at)}</span>` : ''}
+          </div>
+          ${latestSettlement ? `
+            <div style="background:#F7F4F6; border:1px solid #EDE8EB; border-radius:14px; padding:12px 14px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <div style="min-width:0;">
+                  <div style="font-size:14.5px; font-weight:800; color:#211C1F; font-variant-numeric:tabular-nums;">${fmtSettleDate(latestSettlement.settled_at, true)}</div>
+                  <div class="muted" style="font-size:12px; margin-top:3px; font-weight:600;">${esc(name(latestSettlement.from_user_id))} → ${esc(name(latestSettlement.to_user_id))}</div>
+                </div>
+                <b style="font-size:18px; color:#1F6E50; font-variant-numeric:tabular-nums; white-space:nowrap;">${yen(latestSettlement.amount)}</b>
+              </div>
+              <div style="margin-top:9px; padding-top:9px; border-top:1px dashed #E2D9DE; font-size:11.5px; color:#665C62; display:flex; justify-content:space-between; align-items:center;">
+                <span>前回の精算以降に追加された支出</span>
+                <b style="color:#211C1F;">${expensesSinceLastSettle}件</b>
+              </div>
+            </div>
+          ` : '<p class="muted" style="text-align:center; padding:12px 0; margin:0;">まだ精算の記録はありません</p>'}
+        </div>
+
+        ${sortedAllSettlements.length > 0 ? `
+          <div class="card list-card">
+            <div class="list-card-header">
+              <h2>精算履歴</h2>
+              <span class="muted" style="font-size:11px;">直近 ${Math.min(5, sortedAllSettlements.length)} / 全${sortedAllSettlements.length}件</span>
+            </div>
+            <div class="list-card-body" style="max-height: 32vh;">
+              ${sortedAllSettlements.slice(0, 5).map(s => `
+                <div class="expense">
+                  <div class="expense-left">
+                    <div class="cat-avatar" style="background:#EBF7F2; color:#1F6E50; border-color:#D2EFE3;">✓</div>
+                    <div style="min-width:0;">
+                      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                        <b style="font-size:13.5px; color:#211C1F; font-variant-numeric:tabular-nums;">${fmtSettleDate(s.settled_at, true)}</b>
+                        <span style="font-size:10px; font-weight:700; padding:1px 6px; border-radius:999px; background:#F7F4F6; color:#665C62; border:1px solid #EDE8EB;">${fmtRelativeDays(s.settled_at)}</span>
+                      </div>
+                      <div class="muted" style="font-size:11.5px; margin-top:2px;">${esc(name(s.from_user_id))} → ${esc(name(s.to_user_id))}</div>
+                    </div>
+                  </div>
+                  <div class="expense-right">
+                    <b style="font-size:15px; color:#1F6E50; font-variant-numeric:tabular-nums;">${yen(s.amount)}</b>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
       </section>
 
       <!-- メイン③：履歴タブ（スクロール枠バグを完全解消した固定ヘッダー＋独立スクロール構造） -->
@@ -1817,10 +1911,10 @@ async function render(isInitial = false) {
           <div class="card list-card">
             <div class="list-card-header">
               <h2>精算履歴</h2>
-              <span class="muted" style="font-size:11px;">${filteredSettlements.length}件</span>
+              <span class="muted" style="font-size:11px;">${sortedFilteredSettlements.length}件</span>
             </div>
             <div class="list-card-body" style="max-height: 36vh;">
-              ${filteredSettlements.map(s => `<div class="expense"><div class="expense-left"><div class="cat-avatar" style="background:#EBF7F2; color:#1F6E50; border-color:#D2EFE3;">✓</div><div><b class="break-text" style="font-size:14px;">${esc(name(s.from_user_id))} → ${esc(name(s.to_user_id))}</b><div class="muted" style="font-size:11px;">${new Date(s.settled_at).toLocaleDateString('ja-JP')}</div></div></div><div class="expense-right"><b style="font-size: 15px; font-variant-numeric:tabular-nums;">${yen(s.amount)}</b><br><button class="undo-settle ghost" data-id="${s.id}" style="color:#C43E57; padding:3px 9px; font-size:11px; margin-top:4px; border-radius:7px;">取り消す</button></div></div>`).join('') || '<p class="muted" style="text-align:center; padding:20px 0;">まだ精算履歴はありません</p>'}
+              ${sortedFilteredSettlements.map(s => `<div class="expense"><div class="expense-left"><div class="cat-avatar" style="background:#EBF7F2; color:#1F6E50; border-color:#D2EFE3;">✓</div><div style="min-width:0;"><div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;"><b style="font-size:13.5px; color:#211C1F; font-variant-numeric:tabular-nums;">${fmtSettleDate(s.settled_at, true)}</b><span style="font-size:10px; font-weight:700; padding:1px 6px; border-radius:999px; background:#F7F4F6; color:#665C62; border:1px solid #EDE8EB;">${fmtRelativeDays(s.settled_at)}</span></div><div class="muted" style="font-size:11.5px; margin-top:2px;">${esc(name(s.from_user_id))} → ${esc(name(s.to_user_id))}</div></div></div><div class="expense-right"><b style="font-size: 15px; color:#1F6E50; font-variant-numeric:tabular-nums;">${yen(s.amount)}</b><br><button class="undo-settle ghost" data-id="${s.id}" style="color:#C43E57; padding:3px 9px; font-size:11px; margin-top:4px; border-radius:7px;">取り消す</button></div></div>`).join('') || '<p class="muted" style="text-align:center; padding:20px 0;">まだ精算履歴はありません</p>'}
             </div>
           </div>
         `}
@@ -2603,7 +2697,7 @@ async function render(isInitial = false) {
         <button id="out" class="ghost full" style="background:#fff; color:#665C62; margin-top: 6px; padding: 13px;">ログアウト</button>
 
         <div style="text-align: center; margin-top: 24px; font-size: 11px; color: #988D93; font-weight: 600;">
-          PairPocket v1.29.1
+          PairPocket v1.30.0
         </div>
       </section>
 
