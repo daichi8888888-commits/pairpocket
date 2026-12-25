@@ -609,8 +609,8 @@ function updateOnlineBadges() {
   });
 }
 
-type SharedKey = 'subs' | 'utils' | 'tickets' | 'sched' | 'shop' | 'vault' | 'trips' | 'pending_exp';
-const SHARED_KEYS: SharedKey[] = ['subs', 'utils', 'tickets', 'sched', 'shop', 'vault', 'trips', 'pending_exp'];
+type SharedKey = 'subs' | 'utils' | 'tickets' | 'sched' | 'shop' | 'vault' | 'trips';
+const SHARED_KEYS: SharedKey[] = ['subs', 'utils', 'tickets', 'sched', 'shop', 'vault', 'trips'];
 const SHARED_LABELS: Record<SharedKey, string> = {
   subs: 'サブスク',
   utils: '水道・光熱費',
@@ -618,8 +618,7 @@ const SHARED_LABELS: Record<SharedKey, string> = {
   sched: 'ふたりの予定',
   shop: '買い物リスト',
   vault: '暮らし情報メモ',
-  trips: '旅行・イベント費',
-  pending_exp: '支出の確認申請'
+  trips: '旅行・イベント費'
 };
 
 function getSharedList(key: SharedKey): any[] {
@@ -727,13 +726,8 @@ function applyLivePayload(data: any, isFromPoll = true) {
       pendingSyncRender = true;
     }
     if (isFromPoll && !isFirstLoad && fromPartner && gs.shared_updated_key) {
-      if (gs.shared_updated_key === 'pending_exp') {
-        const incomingCount = getSharedList('pending_exp').filter((r: any) => r.requested_by !== uid).length;
-        showToast(incomingCount > 0 ? `📩 ${partnerName}から支出の確認申請が届きました！` : `✅ ${partnerName}が確認申請を更新しました`);
-      } else {
-        const lbl = SHARED_LABELS[gs.shared_updated_key as SharedKey] || '共有データ';
-        showToast(`☁️ ${partnerName}が「${lbl}」を更新しました`);
-      }
+      const lbl = SHARED_LABELS[gs.shared_updated_key as SharedKey] || '共有データ';
+      showToast(`☁️ ${partnerName}が「${lbl}」を更新しました`);
     }
   }
   if (isSharedUpdateOnly && !isFirstLoad) return;
@@ -910,7 +904,6 @@ function scheduleLivePolling() {
 
 // 通信・セッション状態の事前検証（オフライン・有効期限切れを正確に検知）
 let isSavingExpense = false;
-let isApprovingPending = false;
 async function ensureActiveSession(): Promise<{ ok: boolean; expired?: boolean; offline?: boolean; error?: string; userId?: string }> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return { ok: false, offline: true, error: 'オフラインのためサーバーに接続できません' };
@@ -1286,12 +1279,6 @@ async function render(isInitial = false) {
   }
   const activeTrip = trips.find((t: any) => t.id === activeTripId) || null;
 
-  const pendingExpenses = getSharedList('pending_exp')
-    .slice()
-    .sort((a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
-  const incomingPending = pendingExpenses.filter((r: any) => r.requested_by !== uid);
-  const filteredPending = pendingExpenses.filter((r: any) => currentMonth === 'all' || (r.expense_date || '').startsWith(currentMonth));
-
   const utilsMap: Record<string, {water: number, energy: number}> = {};
   utils.forEach((u: any) => {
     if (!utilsMap[u.month]) utilsMap[u.month] = { water: 0, energy: 0 };
@@ -1395,74 +1382,54 @@ async function render(isInitial = false) {
       }).length
     : expenses.filter(e => !(typeof e.title === 'string' && e.title.startsWith('[削除済]'))).length;
 
-  let timelineHtml = '';
-
-  // 📩 承認待ちの支出申請をタイムライン最上部に表示（クリックでOK・追加）
-  filteredPending.forEach((req: any) => {
-    const isIncoming = req.requested_by !== uid;
-    const tStr = fmtTime(req.created_at || (req.expense_date + 'T00:00:00Z'), req.memo, req.expense_date);
-    const hasReceipt = !!parseReceiptMemo(req.memo);
-    const hasSmart = !!parseSmartMemo(req.memo);
-    const detailBadge = hasReceipt
-      ? `<button type="button" class="view-pending-detail" data-id="${req.id}" style="background:#FCEEF1; border:1px solid #F3DCE2; color:#C9465E; padding:4px 9px; border-radius:9px; font-weight:800; font-size:13.5px; cursor:pointer; display:inline-flex; align-items:center; gap:3px; font-variant-numeric:tabular-nums;">🧾 ${yen(req.amount)} <span style="font-size:10px;">▾</span></button>`
-      : (hasSmart
-          ? `<button type="button" class="view-pending-detail" data-id="${req.id}" style="background:#FCEEF1; border:1px solid #F3DCE2; color:#C9465E; padding:4px 9px; border-radius:9px; font-weight:800; font-size:13.5px; cursor:pointer; display:inline-flex; align-items:center; gap:3px; font-variant-numeric:tabular-nums;">🎙️ ${yen(req.amount)} <span style="font-size:10px;">▾</span></button>`
-          : `<b style="font-size:16px; color:#211C1F; font-variant-numeric:tabular-nums;">${yen(req.amount)}</b>`);
-
-    if (isIncoming) {
-      timelineHtml += `
-        <div class="pending-card-tap" data-id="${req.id}" style="background:#FFF8FA; border:1.5px solid #F1C9D4; border-radius:14px; padding:12px; margin-bottom:10px; cursor:pointer;">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
-            <span style="font-size:10.5px; font-weight:800; padding:2px 8px; border-radius:999px; background:#E2556F; color:#fff;">📩 ${esc(name(req.requested_by))}からの申請</span>
-            <span style="font-size:10.5px; font-weight:700; color:#C43E57;">タップでOKして追加</span>
-          </div>
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
-            <div class="expense-left" style="flex:1; min-width:0;">
-              <div class="cat-avatar" style="background:#FCEEF1; border-color:#F1D9E0;">${getCatIcon(req.category)}</div>
-              <div style="min-width:0; flex:1;">
-                <b class="break-text" style="font-size:14px; color:#211C1F;">${esc(req.title)}</b>
-                <div class="muted break-text" style="margin-top:2px; font-size:11px;">
-                  <span style="font-weight:600; color:#6E6369;">${esc(name(req.payer_id))}</span> · ${tStr}
-                  ${req.category ? `<span style="background:#fff; border:1px solid #F1D9E0; padding:1px 6px; border-radius:6px; font-size:10px; margin-left:4px;">${esc(req.category)}</span>` : ''}
-                </div>
-              </div>
-            </div>
-            <div style="text-align:right; flex-shrink:0;">
-              ${detailBadge}
-            </div>
-          </div>
-          <div style="display:flex; gap:8px; margin-top:10px;">
-            <button type="button" class="approve-pending-exp primary" data-id="${req.id}" style="flex:1; padding:9px 10px; font-size:12.5px; border-radius:10px; font-weight:800;">✓ OKして追加</button>
-            <button type="button" class="reject-pending-exp ghost" data-id="${req.id}" style="padding:9px 12px; font-size:12px; border-radius:10px; background:#fff; color:#C43E57; border-color:#F1D9E0;">却下</button>
-          </div>
-        </div>
-      `;
-    } else {
-      timelineHtml += `
-        <div style="background:#FFFBF2; border:1.5px dashed #E8CFA0; border-radius:14px; padding:11px 12px; margin-bottom:10px;">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:7px;">
-            <span style="font-size:10.5px; font-weight:800; padding:2px 8px; border-radius:999px; background:#FEF1D6; color:#9C6514;">⏳ ${esc(partnerName)}の確認待ち</span>
-            <button type="button" class="cancel-pending-exp ghost" data-id="${req.id}" style="padding:2px 9px; font-size:11px; border-radius:7px; background:#fff; color:#9C6514; border-color:#E8CFA0;">取り消す</button>
-          </div>
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
-            <div class="expense-left" style="flex:1; min-width:0;">
-              <div class="cat-avatar" style="background:#FEF6E4; border-color:#F1DFBA;">${getCatIcon(req.category)}</div>
-              <div style="min-width:0; flex:1;">
-                <b class="break-text" style="font-size:14px; color:#211C1F;">${esc(req.title)}</b>
-                <div class="muted break-text" style="margin-top:2px; font-size:11px;">
-                  <span style="font-weight:600; color:#6E6369;">${esc(name(req.payer_id))}</span> · ${tStr}
-                  ${req.category ? `<span style="background:#fff; border:1px solid #EFE9EC; padding:1px 6px; border-radius:6px; font-size:10px; margin-left:4px;">${esc(req.category)}</span>` : ''}
-                </div>
-              </div>
-            </div>
-            <div style="text-align:right; flex-shrink:0;">
-              ${detailBadge}
-            </div>
-          </div>
-        </div>
-      `;
+  // 日付ごとの見出し＆日計集計用ヘルパー
+  const getExpDateKey = (e: any): string => {
+    if (typeof e.expense_date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(e.expense_date)) {
+      return e.expense_date.slice(0, 10);
     }
+    if (e.created_at) {
+      const d = new Date(e.created_at);
+      if (!isNaN(d.getTime())) {
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      }
+    }
+    return '';
+  };
+
+  const fmtDayHeading = (dateKey: string) => {
+    if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return { label: '日付未設定', badge: '' };
+    const [y, mo, da] = dateKey.split('-').map(Number);
+    const d = new Date(y, mo - 1, da);
+    const wdays = ['日', '月', '火', '水', '木', '金', '土'];
+    const now = new Date();
+    const sameYear = y === now.getFullYear();
+    const label = sameYear ? `${mo}月${da}日 (${wdays[d.getDay()]})` : `${y}年${mo}月${da}日 (${wdays[d.getDay()]})`;
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const diffDays = Math.round((startOfToday - d.getTime()) / 86400000);
+    const badge = diffDays === 0 ? '今日' : (diffDays === 1 ? '昨日' : '');
+    return { label, badge };
+  };
+
+  const fmtTimeOnly = (raw: string, memo?: string) => {
+    if (memo === '自動追加') return '00:00';
+    if (!raw) return '';
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) return '';
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+
+  const dayTotalsMap: Record<string, { sum: number; count: number }> = {};
+  filteredExpenses.forEach(e => {
+    if (typeof e.title === 'string' && e.title.startsWith('[削除済]')) return;
+    const dk = getExpDateKey(e);
+    if (!dk) return;
+    if (!dayTotalsMap[dk]) dayTotalsMap[dk] = { sum: 0, count: 0 };
+    dayTotalsMap[dk].sum += Number(e.amount) || 0;
+    dayTotalsMap[dk].count += 1;
   });
+
+  let timelineHtml = '';
+  let lastDateKey = '';
 
   timeline.forEach(item => {
     if (item.type === 'settlement') {
@@ -1474,11 +1441,29 @@ async function render(isInitial = false) {
           ✓ 精算 ${yen(s.amount)} · ${tStr}${rel ? ` (${rel})` : ''}
         </span>
       </div>`;
+      lastDateKey = '';
     } else {
       const e = item.data;
-      const tStr = fmtTime(item.raw, e.memo, e.expense_date);
       const isDel = typeof e.title === 'string' && e.title.startsWith('[削除済]');
       if (isDel && hideDeletedInTimeline) return;
+
+      const dateKey = getExpDateKey(e);
+      if (dateKey && dateKey !== lastDateKey) {
+        const { label, badge } = fmtDayHeading(dateKey);
+        const dayInfo = dayTotalsMap[dateKey] || { sum: 0, count: 0 };
+        timelineHtml += `
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin:${lastDateKey ? '16px' : '4px'} 0 6px; padding:6px 10px; background:#F7F4F6; border:1px solid #EDE8EB; border-radius:10px;">
+            <div style="display:flex; align-items:center; gap:6px; min-width:0;">
+              <b style="font-size:12.5px; color:#211C1F; white-space:nowrap;">📅 ${label}</b>
+              ${badge ? `<span style="font-size:10px; font-weight:800; padding:1px 7px; border-radius:999px; background:${badge === '今日' ? '#FCEEF1' : '#fff'}; color:${badge === '今日' ? '#C43E57' : '#665C62'}; border:1px solid ${badge === '今日' ? '#F1D9E0' : '#E5DEE2'}; white-space:nowrap;">${badge}</span>` : ''}
+            </div>
+            ${dayInfo.count > 0 ? `<span style="font-size:11.5px; font-weight:800; color:#665C62; font-variant-numeric:tabular-nums; white-space:nowrap;">計 ${yen(dayInfo.sum)} <span style="font-weight:600; color:#988D93;">(${dayInfo.count}件)</span></span>` : ''}
+          </div>
+        `;
+        lastDateKey = dateKey;
+      }
+
+      const tStr = fmtTimeOnly(item.raw, e.memo) || fmtTime(item.raw, e.memo, e.expense_date);
       const receiptItems = parseReceiptMemo(e.memo);
       const smartDetail = parseSmartMemo(e.memo);
       
@@ -1536,7 +1521,7 @@ async function render(isInitial = false) {
     }
   });
 
-  if (timeline.length === 0 && filteredPending.length === 0) timelineHtml = '<p class="muted" style="text-align: center; padding: 28px 0;">まだ履歴がありません</p>';
+  if (timeline.length === 0) timelineHtml = '<p class="muted" style="text-align: center; padding: 28px 0;">まだ履歴がありません</p>';
 
   const validFilteredExps = filteredExpenses.filter(e => !(typeof e.title === 'string' && e.title.startsWith('[削除済]')));
   const filteredTotalAmount = validFilteredExps.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
@@ -1726,16 +1711,6 @@ async function render(isInitial = false) {
           </button>
         </div>
       </header>
-
-      ${incomingPending.length > 0 ? `
-        <div style="background:linear-gradient(135deg, #FFF3F6, #FCEEF1); border:1.5px solid #F1C9D4; border-radius:16px; padding:11px 14px; margin-bottom:12px; display:flex; justify-content:space-between; align-items:center; gap:10px; box-shadow:0 4px 12px rgba(226,85,111,0.08);">
-          <div style="min-width:0; flex:1;">
-            <div style="font-size:12.5px; font-weight:800; color:#C43E57;">📩 ${esc(partnerName)}から ${incomingPending.length}件の確認申請</div>
-            <div class="muted" style="font-size:11px; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">「${esc(incomingPending[0].title)}」${yen(incomingPending[0].amount)}${incomingPending.length > 1 ? ` ほか${incomingPending.length - 1}件` : ''}</div>
-          </div>
-          <button id="btnJumpToPending" type="button" class="primary" style="padding:7px 12px; font-size:11.5px; border-radius:999px; font-weight:800; white-space:nowrap; flex-shrink:0;">確認する →</button>
-        </div>
-      ` : ''}
       
       <!-- ☰ サイドメニュー -->
       <div id="menuDrawer" class="hide" style="position: fixed; inset: 0; background: rgba(24, 19, 22, 0.44); z-index: 9999; backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px);">
@@ -1790,7 +1765,7 @@ async function render(isInitial = false) {
       <section id="sec-entry">
         <div class="section-head">
           <h2 class="section-title">支出を記録</h2>
-          <button id="saveTop" class="primary" style="padding: 9px 19px; font-size: 13.5px; border-radius: 999px; font-weight: 800; white-space: nowrap; flex-shrink: 0;">${members.length >= 2 ? '📩 申請する' : '＋ 追加する'}</button>
+          <button id="saveTop" class="primary" style="padding: 9px 19px; font-size: 13.5px; border-radius: 999px; font-weight: 800; white-space: nowrap; flex-shrink: 0;">＋ 追加する</button>
         </div>
 
         <div class="card" style="margin-top: 0;">
@@ -1854,8 +1829,8 @@ async function render(isInitial = false) {
           <!-- 案A：金額を入れて1タップで即保存（タイトル・カテゴリ自動入力） -->
           <div style="margin-top: 16px;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:7px;">
-              <label class="field-label" style="margin:0;">${members.length >= 2 ? '⚡ 1タップで申請' : '⚡ 1タップで即保存'}</label>
-              <span class="muted" style="font-size:10.5px;">${members.length >= 2 ? '相手のOK後に精算へ反映' : '金額入力後そのまま保存'}</span>
+              <label class="field-label" style="margin:0;">⚡ 1タップで即保存</label>
+              <span class="muted" style="font-size:10.5px;">金額入力後そのまま保存</span>
             </div>
             <div style="display:grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px;">
               ${[
@@ -2804,7 +2779,7 @@ async function render(isInitial = false) {
         <button id="out" class="ghost full" style="background:#fff; color:#665C62; margin-top: 6px; padding: 13px;">ログアウト</button>
 
         <div style="text-align: center; margin-top: 24px; font-size: 11px; color: #988D93; font-weight: 600;">
-          PairPocket v1.31.0
+          PairPocket v1.32.0
         </div>
       </section>
 
@@ -3735,145 +3710,6 @@ function showCalc() {
 function wire(state: any, myName: string, partnerName: string, partnerUid: string, filteredExpenses: any[], nameFn: (id: string) => string) {
   document.querySelectorAll('.manual-sync-btn').forEach((b: any) => {
     b.onclick = () => manualSync();
-  });
-
-  // 📩 相手からの確認申請バナー・承認・却下・取り消し・内訳確認
-  q('#btnJumpToPending')?.addEventListener('click', () => {
-    historyViewMode = 'timeline';
-    setTab('history');
-    render(false);
-  });
-
-  const approvePendingById = async (reqId: string, triggerBtn?: HTMLButtonElement | null) => {
-    if (isApprovingPending) return;
-    const list = getSharedList('pending_exp');
-    const req = list.find((r: any) => r.id === reqId);
-    if (!req) {
-      showToast('この申請はすでに処理されています');
-      render(false);
-      return;
-    }
-    const sess = await ensureActiveSession();
-    if (!sess.ok) {
-      showToast(`⚠️ ${sess.error || '承認できませんでした'}`, true);
-      if (sess.expired) authView('ログインの有効期限が切れました。もう一度ログインしてください。');
-      return;
-    }
-
-    isApprovingPending = true;
-    if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = '追加中…'; }
-    try {
-      const { error } = await supabase.rpc('add_shared_expense', {
-        input_pair_id: pair,
-        input_title: req.title || '支出',
-        input_amount: Math.round(Number(req.amount) || 0),
-        input_payer_id: req.payer_id || uid,
-        input_category: req.category || 'その他',
-        input_expense_date: req.expense_date || getToday(),
-        input_memo: req.memo || null
-      });
-      if (error) throw error;
-
-      const nextList = getSharedList('pending_exp').filter((r: any) => r.id !== reqId);
-      await saveSharedListAsync('pending_exp', nextList);
-      await load();
-      render(false);
-      showToast(`✅ 「${req.title} (${yen(req.amount)})」をOKして追加しました！`);
-    } catch (err: any) {
-      showToast(`⚠️ 承認に失敗しました（${err?.message || '通信エラー'}）`, true);
-      if (triggerBtn) { triggerBtn.disabled = false; triggerBtn.textContent = '✓ OKして追加'; }
-    } finally {
-      isApprovingPending = false;
-    }
-  };
-
-  document.querySelectorAll('.approve-pending-exp').forEach((b: any) => {
-    b.onclick = (e: Event) => {
-      e.stopPropagation();
-      approvePendingById(b.dataset.id, b);
-    };
-  });
-
-  document.querySelectorAll('.pending-card-tap').forEach((card: any) => {
-    card.onclick = () => {
-      const id = card.dataset.id;
-      const req = getSharedList('pending_exp').find((r: any) => r.id === id);
-      if (!req) return;
-      if (!confirm(`「${req.title} (${yen(req.amount)})」をOKして家計簿に追加しますか？`)) return;
-      approvePendingById(id, card.querySelector('.approve-pending-exp'));
-    };
-  });
-
-  document.querySelectorAll('.reject-pending-exp').forEach((b: any) => {
-    b.onclick = async (e: Event) => {
-      e.stopPropagation();
-      const id = b.dataset.id;
-      const list = getSharedList('pending_exp');
-      const req = list.find((r: any) => r.id === id);
-      if (!req) return;
-      if (!confirm(`「${req.title} (${yen(req.amount)})」の申請を却下しますか？`)) return;
-      const sess = await ensureActiveSession();
-      if (!sess.ok) return showToast(`⚠️ ${sess.error || '却下できませんでした'}`, true);
-      b.disabled = true;
-      const res = await saveSharedListAsync('pending_exp', list.filter((r: any) => r.id !== id));
-      if (!res.ok) {
-        b.disabled = false;
-        return showToast(`⚠️ 却下に失敗しました（${res.error || '通信エラー'}）`, true);
-      }
-      render(false);
-      showToast('🗑️ 申請を却下しました');
-    };
-  });
-
-  document.querySelectorAll('.cancel-pending-exp').forEach((b: any) => {
-    b.onclick = async (e: Event) => {
-      e.stopPropagation();
-      const id = b.dataset.id;
-      const list = getSharedList('pending_exp');
-      const req = list.find((r: any) => r.id === id);
-      if (!req) return;
-      if (!confirm(`「${req.title} (${yen(req.amount)})」の申請を取り消しますか？`)) return;
-      const sess = await ensureActiveSession();
-      if (!sess.ok) return showToast(`⚠️ ${sess.error || '取り消しできませんでした'}`, true);
-      b.disabled = true;
-      const res = await saveSharedListAsync('pending_exp', list.filter((r: any) => r.id !== id));
-      if (!res.ok) {
-        b.disabled = false;
-        return showToast(`⚠️ 取り消しに失敗しました（${res.error || '通信エラー'}）`, true);
-      }
-      render(false);
-      showToast('↩️ 申請を取り消しました');
-    };
-  });
-
-  document.querySelectorAll('.view-pending-detail').forEach((b: any) => {
-    b.onclick = (e: Event) => {
-      e.stopPropagation();
-      const req = getSharedList('pending_exp').find((r: any) => r.id === b.dataset.id);
-      if (!req) return;
-      const receiptItems = parseReceiptMemo(req.memo);
-      const smartDetail = parseSmartMemo(req.memo);
-      if (receiptItems) {
-        q('#receiptDetailTitle').textContent = `🧾 ${req.title}（確認待ち）`;
-        q('#receiptDetailMeta').textContent = `支払: ${nameFn(req.payer_id)} ・ ${fmtTime(req.created_at || req.expense_date, req.memo, req.expense_date)}`;
-        let rawSum = 0;
-        q('#receiptDetailList').innerHTML = receiptItems.map(item => {
-          const price = Number(item.price) || 0;
-          rawSum += price;
-          const share = item.split === 'half' ? Math.round(price / 2) : (item.split === 'partner' ? price : 0);
-          const label = item.split === 'half' ? '折半(50%)' : (item.split === 'partner' ? '相手(100%)' : '自分(0%)');
-          return `<div style="display:flex; justify-content:space-between; align-items:center; padding:9px 0; border-bottom:1px solid #f5e9ed; font-size:13px;"><div><b>${esc(item.name)}</b><div class="muted" style="font-size:11px;">単価 ${yen(price)} · ${label}</div></div><b style="color:#e7617d;">${yen(share)}</b></div>`;
-        }).join('');
-        q('#receiptDetailSummary').innerHTML = `<div style="display:flex; justify-content:space-between; font-size:13px; margin-bottom:6px;"><span>レシート合計 (${receiptItems.length}品)</span><b>${yen(rawSum)}</b></div><div style="display:flex; justify-content:space-between; font-size:16px; color:#e7617d; font-weight:800;"><span>相手への請求額</span><span>${yen(req.amount)}</span></div>`;
-        q('#receiptDetailModal').style.display = 'flex';
-      } else if (smartDetail) {
-        q('#receiptDetailTitle').textContent = '🎙️ 音声入力データ詳細（確認待ち）';
-        q('#receiptDetailMeta').textContent = `品目: ${req.title} (${req.category || 'その他'}) ・ 支払: ${nameFn(req.payer_id)}`;
-        q('#receiptDetailList').innerHTML = `<div style="padding:10px 0;"><div class="muted" style="font-size:11px; font-weight:bold; margin-bottom:6px;">🗣️ 聞き取った文章</div><div style="background:#fffafb; border:1px solid #f0dfe4; border-left:4px solid #e7617d; border-radius:10px; padding:12px; font-size:14px; font-weight:bold; color:#3e3438;">「${esc(smartDetail.rawText || '')}」</div></div>`;
-        q('#receiptDetailSummary').innerHTML = `<div style="display:flex; justify-content:space-between; font-size:16px; color:#e7617d; font-weight:800;"><span>相手への請求額</span><span>${yen(req.amount)}</span></div>`;
-        q('#receiptDetailModal').style.display = 'flex';
-      }
-    };
   });
   q('#copyInviteBtn')?.addEventListener('click', async () => {
     const codeText = q('#copyInviteBtn')?.previousElementSibling?.textContent?.trim();
@@ -5573,82 +5409,52 @@ async function save(quickCat?: string) {
   isSavingExpense = true;
   const saveBtn = q('#saveTop');
   const quickBtns = Array.from(document.querySelectorAll('.quick-cat-save')) as HTMLButtonElement[];
-  const needsApproval = members.length >= 2;
-  const partnerName = members.find(m => m.user_id !== uid)?.profiles?.display_name || '相手';
-  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = needsApproval ? '申請中…' : '保存中…'; }
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '保存中…'; }
   quickBtns.forEach(b => { b.disabled = true; b.style.opacity = '0.6'; });
 
   try {
-    if (needsApproval) {
-      const newReq = {
-        id: 'req_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    const { error } = await supabase.rpc('add_shared_expense', {
+      input_pair_id: pair,
+      input_title: title,
+      input_amount: amount,
+      input_payer_id: payerId,
+      input_category: cat,
+      input_expense_date: date,
+      input_memo: memoPayload
+    });
+    if (error) throw error;
+
+    pendingReceiptItems = [];
+    pendingReceiptCategory = '';
+    pendingReceiptTitle = '';
+    pendingVoiceDetail = null;
+    if (q('#amount')) q('#amount').value = '';
+    if (q('#title')) q('#title').value = '';
+    if (q('#cat')) q('#cat').value = '';
+    showCalc();
+
+    const loadRes = await load();
+    if (!loadRes.ok) {
+      expenses.unshift({
+        id: 'saved-' + Date.now(),
+        pair_id: pair,
         title,
         amount,
         payer_id: payerId,
         category: cat,
         expense_date: date,
         memo: memoPayload,
-        requested_by: uid,
         created_at: new Date().toISOString()
-      };
-      const curList = getSharedList('pending_exp');
-      const saveRes = await saveSharedListAsync('pending_exp', [newReq, ...curList]);
-      if (!saveRes.ok) throw new Error(saveRes.error || '申請の送信に失敗しました');
-
-      pendingReceiptItems = [];
-      pendingReceiptCategory = '';
-      pendingReceiptTitle = '';
-      pendingVoiceDetail = null;
-      if (q('#amount')) q('#amount').value = '';
-      if (q('#title')) q('#title').value = '';
-      if (q('#cat')) q('#cat').value = '';
-      showCalc();
-      render(false);
-      showToast(`📩 「${title} (${yen(amount)})」を${partnerName}に申請しました！`);
-    } else {
-      const { error } = await supabase.rpc('add_shared_expense', {
-        input_pair_id: pair,
-        input_title: title,
-        input_amount: amount,
-        input_payer_id: payerId,
-        input_category: cat,
-        input_expense_date: date,
-        input_memo: memoPayload
       });
-      if (error) throw error;
-
-      pendingReceiptItems = [];
-      pendingReceiptCategory = '';
-      pendingReceiptTitle = '';
-      pendingVoiceDetail = null;
-      if (q('#amount')) q('#amount').value = '';
-      if (q('#title')) q('#title').value = '';
-      if (q('#cat')) q('#cat').value = '';
-      showCalc();
-
-      const loadRes = await load();
-      if (!loadRes.ok) {
-        expenses.unshift({
-          id: 'saved-' + Date.now(),
-          pair_id: pair,
-          title,
-          amount,
-          payer_id: payerId,
-          category: cat,
-          expense_date: date,
-          memo: memoPayload,
-          created_at: new Date().toISOString()
-        });
-      }
-      render(false);
-      showToast(`✅ 「${title} (${yen(amount)})」を追加しました！`);
     }
+    render(false);
+    showToast(`✅ 「${title} (${yen(amount)})」を追加しました！`);
   } catch (err: any) {
-    showToast(`⚠️ 送信できませんでした（${err?.message || '通信エラー・未接続'}）`, true);
+    showToast(`⚠️ 追加できませんでした（${err?.message || '通信エラー・未接続'}）`, true);
   } finally {
     isSavingExpense = false;
     const sb = q('#saveTop');
-    if (sb) { sb.disabled = false; sb.textContent = members.length >= 2 ? '📩 申請する' : '＋ 追加する'; }
+    if (sb) { sb.disabled = false; sb.textContent = '＋ 追加する'; }
     document.querySelectorAll('.quick-cat-save').forEach((b: any) => {
       b.disabled = false;
       b.style.opacity = '1';
